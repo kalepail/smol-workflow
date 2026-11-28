@@ -133,7 +133,7 @@
    * Note: Use secrets to store sensitive data.
    * https://developers.cloudflare.com/workers/configuration/secrets/
    */
-    // Required Worker secrets: SECRET, SK, PIXELLAB_KEY, CF_API_TOKEN, CF_ZONE_ID, CF_AIG_TOKEN (optional: ADMIN_SECRET for admin routes, USER_QUOTA_OVERRIDES JSON map of address -> {classic?, elevenlabs?, burstPerMinute?}). CF_AI_GATEWAY_ID ("smol") is ElevenLabs-only (60 req/day); never route Workers AI through it.
+    // Required Worker secrets: SECRET, SK, PIXELLAB_KEY, CF_API_TOKEN, CF_ZONE_ID, CF_AIG_TOKEN (optional: ADMIN_SECRET for admin routes; per-address quota overrides live in UserQuotaDO v8). CF_AI_GATEWAY_ID ("smol") is ElevenLabs-only (60 req/day); never route Workers AI through it.
     /**
    * Service Bindings (communicate between multiple Workers)
    * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings

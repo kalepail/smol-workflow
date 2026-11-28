@@ -395,7 +395,13 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 			assert.equal(res.headers.get('Cache-Control'), 'no-store')
 			const setCookie = res.headers.get('Set-Cookie') ?? ''
 			assert.match(setCookie, /smol_token=/)
-			assert.doesNotMatch(setCookie, /HttpOnly/i, 'httpOnly must stay off until after cutover + noot resolution')
+			assert.match(setCookie, /HttpOnly/i, 'smol_token must be HttpOnly (X9)')
+			assert.deepEqual(await res.json(), {
+				ok: true,
+				contractId: derivedContractId,
+				keyId: paddedKeyId,
+				username: 'alice',
+			})
 			assert.equal(db.prepare('SELECT Username FROM Users WHERE "Address" = ?').get(derivedContractId)?.Username, 'alice')
 
 			// Second create for same Users.Address -> 409
@@ -413,11 +419,11 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 			assert.equal(dup.status, 409)
 			assert.equal(db.prepare('SELECT count(*) AS n FROM Users WHERE "Address" = ?').get(derivedContractId)?.n, 1)
 
-			// Logout also sets Cache-Control: no-store and keeps non-HttpOnly cookie
+			// Logout also sets Cache-Control: no-store and clears HttpOnly cookie
 			const logoutRes = await request('/logout', { method: 'POST', headers: { Origin: origin } })
 			assert.equal(logoutRes.status, 204)
 			assert.equal(logoutRes.headers.get('Cache-Control'), 'no-store')
-			assert.doesNotMatch(logoutRes.headers.get('Set-Cookie') ?? '', /HttpOnly/i)
+			assert.match(logoutRes.headers.get('Set-Cookie') ?? '', /HttpOnly/i)
 		} finally {
 			db.close()
 		}
@@ -780,6 +786,7 @@ test('GET /session returns verified identity, stays private no-store, and clears
 		assert.equal(stale.status, 200)
 		assert.equal(stale.headers.get('Cache-Control'), 'private, no-store')
 		assert.match(stale.headers.get('Set-Cookie') ?? '', /smol_token=noop;.*Max-Age=0/i)
+		assert.match(stale.headers.get('Set-Cookie') ?? '', /HttpOnly/i)
 		assert.deepEqual(await stale.json(), { authenticated: false, contractId: null, keyId: null, username: null })
 
 		const owner = derivePasskeyKitContractId(Buffer.from('session-user-cred'))

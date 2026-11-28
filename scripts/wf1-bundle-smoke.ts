@@ -464,12 +464,20 @@ async function webauthnAndAudio() {
 		})
 		assert.equal(badRp.response.status, 400)
 		assert.match(badRp.text, /Passkey origin does not match this domain/)
+		const cookieToken = (res: Response) => {
+			const header = res.headers.get('Set-Cookie') ?? ''
+			assert.match(header, /HttpOnly/i, 'smol_token cookie must be HttpOnly')
+			const match = /smol_token=([^;]+)/.exec(header)
+			assert.ok(match?.[1], 'expected smol_token in Set-Cookie')
+			return match[1]
+		}
 		const created = await login('https://noot.smol.xyz', {
 			type: 'create', keyId: `${keyId}=`, contractId, username: 'smoke', response: registrationResponse(credentialId, publicKey, 'https://noot.smol.xyz', 'smol.xyz', challenge),
 		})
 		assert.equal(created.response.status, 200, created.text)
 		assert.equal(created.response.headers.get('Cache-Control'), 'no-store')
-		assert.equal(claims(created.text).sub, contractId)
+		assert.deepEqual(JSON.parse(created.text), { ok: true, contractId, keyId: `${keyId}=`, username: 'smoke' })
+		assert.equal(claims(cookieToken(created.response)).sub, contractId)
 		assert.equal((await db.prepare('SELECT Username FROM Users WHERE "Address" = ?1').bind(contractId).first())?.Username, 'smoke')
 
 		// Authentication (passkey-kit signer read from the mocked mainnet ledger): smol.xyz RP ID.
@@ -479,7 +487,13 @@ async function webauthnAndAudio() {
 		const connect = (response: unknown) => login('https://smol.xyz', { type: 'connect', protocol: 'passkey-kit', keyId, contractId, response })
 		const connected = await connect(authenticationResponse(credentialId, privateKey, 'https://smol.xyz', 'smol.xyz', random))
 		assert.equal(connected.response.status, 200, connected.text)
-		assert.deepEqual([claims(connected.text).sub, claims(connected.text).key, claims(connected.text).usr], [contractId, keyId, 'smoke'])
+		const connectedJwt = cookieToken(connected.response)
+		assert.deepEqual(JSON.parse(connected.text), { ok: true, contractId, keyId, username: 'smoke' })
+		assert.deepEqual([claims(connectedJwt).sub, claims(connectedJwt).key, claims(connectedJwt).usr], [contractId, keyId, 'smoke'])
+		const session = await call(mf, '/session', { headers: { Cookie: `smol_token=${connectedJwt}` } })
+		assert.equal(session.response.status, 200)
+		assert.equal(session.response.headers.get('Cache-Control'), 'private, no-store')
+		assert.deepEqual(JSON.parse(session.text), { authenticated: true, contractId, keyId, username: 'smoke' })
 		const forged = await connect(authenticationResponse(credentialId, generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey, 'https://smol.xyz', 'smol.xyz', random))
 		assert.equal(forged.response.status, 400, 'signature from another key rejected')
 		const shortChallenge = await connect(authenticationResponse(credentialId, privateKey, 'https://smol.xyz', 'smol.xyz', randomBytes(15).toString('base64url')))

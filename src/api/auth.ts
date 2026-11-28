@@ -63,6 +63,7 @@ auth.get('/session', optionalAuth, async (c) => {
 	if (getCookie(c, 'smol_token')) {
 		setCookie(c, 'smol_token', 'noop', {
 			path: '/',
+			httpOnly: true,
 			secure: true,
 			sameSite: 'Lax',
 			maxAge: 0,
@@ -213,6 +214,7 @@ auth.post('/login', async (c) => {
 
 	setCookie(c, 'smol_token', token, {
 		path: '/',
+		httpOnly: true,
 		secure: true,
 		sameSite: 'Lax',
 		maxAge: 60 * 60 * 24 * 30,
@@ -220,12 +222,18 @@ auth.post('/login', async (c) => {
 	})
 
 	c.header('Cache-Control', 'no-store')
-	return c.text(token)
+	return c.json({
+		ok: true,
+		contractId: verifiedContractId,
+		keyId: verifiedKeyId,
+		username: typeof username === 'string' ? username : null,
+	})
 })
 
 auth.post('/logout', async (c) => {
 	setCookie(c, 'smol_token', 'noop', {
 		path: '/',
+		httpOnly: true,
 		secure: true,
 		sameSite: 'Lax',
 		maxAge: 0,
