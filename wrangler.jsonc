@@ -122,7 +122,6 @@
         "BURST_LIMIT_PER_MINUTE": "5",
         "GLOBAL_DAILY_LIMIT_CLASSIC": "100",
         "GLOBAL_DAILY_LIMIT_ELEVENLABS": "50",
-        "PLAY_COUNT_MODE": "beacon",
         "MIXTAPE_DEDUPE_AI_ENABLED": "true",
         // Step 5 NSFW classifier: tuned "clef" (27B + cover PNG). "llama-guard" is the instant rollback.
         "NSFW_PROVIDER": "clef",

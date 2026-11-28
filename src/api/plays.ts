@@ -5,8 +5,6 @@ import { optionalAuth } from '../middleware/auth'
 
 const plays = new Hono<HonoEnv>()
 
-export type PlayCountMode = 'server' | 'beacon'
-
 const MUSIC_ID_RE = /^[A-Za-z0-9_-]{1,128}$/
 const PLAY_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/
 const DEFAULT_PLAY_COOLDOWN_SECONDS = 30
@@ -14,10 +12,6 @@ const PLAY_ID_DEDUPE_SECONDS = 300
 const DEFAULT_PLAY_RATE_LIMIT_PER_MINUTE = 30
 const MAX_PLAY_BODY_BYTES = 1024
 const PLAY_GATE_SHARD_COUNT = 64
-
-export function getPlayCountMode(env: Env): PlayCountMode {
-	return env.PLAY_COUNT_MODE?.trim().toLowerCase() === 'beacon' ? 'beacon' : 'server'
-}
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
 	if (!raw) return fallback
@@ -127,17 +121,12 @@ async function extractOptionalPlayIdBounded(c: Context<HonoEnv>): Promise<string
 }
 
 /**
- * Q11 cutover-ready play-counting beacon (`POST /plays/:musicId`).
+ * Play-counting beacon (`POST /plays/:musicId`).
  *
- * - Bounds optional request bodies to <= 1 KiB (413 on overflow) before any JSON parsing or DO RPC.
- * - When `PLAY_COUNT_MODE === 'server'` (default while legacy smol.xyz is live):
- *   validates `musicId` and returns 202 `{ ok: true, counted: false, mode: 'server' }`
- *   with zero D1 or DO calls so new frontends can emit beacons pre-cutover without double-counting.
- * - When `PLAY_COUNT_MODE === 'beacon'`:
- *   atomically serializes per-caller deduplication (30s song cooldown + optional 300s `playId`)
- *   and minute burst rate-limiting inside a fixed 64-shard SQLite Durable Object (`play-gate:00..63`)
- *   BEFORE issuing the indexed D1 `UPDATE Smols SET Plays = Plays + 1`, so concurrent duplicates
- *   and retries produce at most one D1 increment.
+ * Bounds optional request bodies to <= 1 KiB (413 on overflow) before any JSON parsing or DO RPC,
+ * then atomically serializes per-caller deduplication (30s song cooldown + optional 300s `playId`)
+ * and minute burst rate-limiting inside a fixed 64-shard SQLite Durable Object (`play-gate:00..63`)
+ * BEFORE issuing the indexed D1 `UPDATE Smols SET Plays = Plays + 1`.
  */
 plays.post('/:musicId', optionalAuth, async (c) => {
 	const rawMusicId = c.req.param('musicId')?.trim() || ''
@@ -147,14 +136,7 @@ plays.post('/:musicId', optionalAuth, async (c) => {
 		throw new HTTPException(400, { message: 'Invalid musicId' })
 	}
 
-	const mode = getPlayCountMode(c.env)
 	const playId = await extractOptionalPlayIdBounded(c)
-
-	if (mode !== 'beacon') {
-		const res = c.json({ ok: true, counted: false, mode: 'server' }, 202)
-		res.headers.set('Cache-Control', 'no-store')
-		return res
-	}
 
 	if (!c.env.USER_QUOTA) {
 		throw new HTTPException(503, { message: 'Play beacon admission service unavailable' })

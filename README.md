@@ -108,7 +108,8 @@ migrations/
 ### Quota & Plays
 - `GET /quota` — Authenticated per-provider daily quota snapshot (`no-store`)
 - `POST /admin/quota-override` — Admin (`ADMIN_SECRET`, `private, no-store`): `{ address, action?: 'inspect' | 'set' | 'clear', classic?, elevenlabs?, burstPerMinute? }` inspects, replaces or clears one address's override stored in its `UserQuotaDO` and returns `{ override, limits, source }`
-- `POST /plays/:musicId` — Play beacon. `202 { counted: false }` while `PLAY_COUNT_MODE=server`; deduped, rate-limited `Plays` increment in `beacon` mode
+- `GET /session` — Verified session check (`private, no-store`); returns `{ authenticated, contractId, keyId, username }` and clears stale/invalid `smol_token` cookies
+- `POST /plays/:musicId` — Deduped, rate-limited play beacon (`Plays` increment; media GETs never touch D1)
 
 ## Bindings, Vars & Secrets
 
@@ -129,7 +130,7 @@ migrations/
 - `ELEVENLABS_FALLBACK_ENABLED` — Enable automatic AISG → ElevenLabs fallback (`true` / `false`)
 - `DAILY_LIMIT_CLASSIC` (10), `DAILY_LIMIT_ELEVENLABS` (5), `BURST_LIMIT_PER_MINUTE` (5) — Default per-user generation quotas
 - `GLOBAL_DAILY_LIMIT_CLASSIC` (100), `GLOBAL_DAILY_LIMIT_ELEVENLABS` (50) — Global generation ceilings per UTC day. The ElevenLabs cap bounds worst-case spend at ~$75/day while the global quota Durable Object responds; the dedicated ElevenLabs `SMOL` key (`100k` credits/refresh, Auto Top Up off) and `smol` gateway (`60 req/day`) enforce hard outer caps.
-- `PLAY_COUNT_MODE` — `beacon` (current live mode: count via `POST /plays/:musicId`) or `server` (count on media GET); optional `PLAY_BEACON_COOLDOWN_SECONDS` (30), `PLAY_BEACON_RATE_LIMIT_PER_MINUTE` (30)
+- Play beacon optional vars: `PLAY_BEACON_COOLDOWN_SECONDS` (30), `PLAY_BEACON_RATE_LIMIT_PER_MINUTE` (30)
 - `MIXTAPE_DEDUPE_AI_ENABLED` — Tier 2 clef-flash mixtape tie-breaker (enabled unless exactly `false`)
 - `RPC_URL`, `NETWORK_PASSPHRASE`, `SMOL_CONTRACT_ID` — Stellar mainnet RPC & contract config
 - `SEARCH_BACKFILL_CRON_ENABLED` — Hourly search backfill sweep (`true` / `false`; 20-row pages, up to 5 per run)

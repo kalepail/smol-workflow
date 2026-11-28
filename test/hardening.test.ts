@@ -765,3 +765,36 @@ test('Item 5 (F5): failure and GET /:id detail responses never leak env vars, st
 		db.close()
 	}
 })
+
+test('GET /session returns verified identity, stays private no-store, and clears stale cookies', async () => {
+	const { db, request } = createHarness()
+	try {
+		const anon = await request('/session')
+		assert.equal(anon.status, 200)
+		assert.equal(anon.headers.get('Cache-Control'), 'private, no-store')
+		assert.equal(anon.headers.get('CDN-Cache-Control'), 'no-store')
+		assert.equal(anon.headers.get('Set-Cookie'), null)
+		assert.deepEqual(await anon.json(), { authenticated: false, contractId: null, keyId: null, username: null })
+
+		const stale = await request('/session', { headers: { Cookie: 'smol_token=stale.invalid.token' } })
+		assert.equal(stale.status, 200)
+		assert.equal(stale.headers.get('Cache-Control'), 'private, no-store')
+		assert.match(stale.headers.get('Set-Cookie') ?? '', /smol_token=noop;.*Max-Age=0/i)
+		assert.deepEqual(await stale.json(), { authenticated: false, contractId: null, keyId: null, username: null })
+
+		const owner = derivePasskeyKitContractId(Buffer.from('session-user-cred'))
+		const token = await createAuthToken(owner, SECRET, 'tyler')
+		const authed = await request('/session', { headers: { Cookie: `smol_token=${token}` } })
+		assert.equal(authed.status, 200)
+		assert.equal(authed.headers.get('Cache-Control'), 'private, no-store')
+		assert.equal(authed.headers.get('Set-Cookie'), null)
+		assert.deepEqual(await authed.json(), {
+			authenticated: true,
+			contractId: owner,
+			keyId: 'test-key-id',
+			username: 'tyler',
+		})
+	} finally {
+		db.close()
+	}
+})

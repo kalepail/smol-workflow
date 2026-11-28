@@ -193,12 +193,12 @@ test('HEAD, iOS bytes=0-1 probe, full matrix (cold + warm), 416 headers, If-Rang
 	assert.equal(zeroSuffix416.status, 416)
 	assert.equal(zeroSuffix416.headers.get('Content-Range'), 'bytes */1024')
 
-	// 4. Full GET populates canonical origin-neutral cache and counts 1 real play start
+	// 4. Full GET populates canonical origin-neutral cache without touching D1 Plays (beacon-only)
 	const fullCold = await send('/song/track-abc.mp3', { headers: { Origin: 'https://smol.xyz' } })
 	assert.equal(fullCold.status, 200)
 	assert.equal(fullCold.headers.get('Content-Length'), '1024')
 	assert.deepEqual(new Uint8Array(await fullCold.arrayBuffer()), audioBytes)
-	assert.equal(harness.getPlayIncrements(), 1, 'Full GET counts as 1 real play start')
+	assert.equal(harness.getPlayIncrements(), 0, 'Media GET must not increment Plays (beacon-only)')
 	assert.equal(harness.edgeCache.entries.size, 1, 'Full 200 should populate edge cache')
 
 	// Verify cached copy is origin-neutral (no ACAO stored in cache)
@@ -216,7 +216,7 @@ test('HEAD, iOS bytes=0-1 probe, full matrix (cold + warm), 416 headers, If-Rang
 	assert.equal(warmHead.status, 200)
 	assert.equal(warmHead.headers.get('Content-Length'), '1024')
 	assert.equal(warmHead.headers.get('Access-Control-Allow-Origin'), 'https://noot.smol.xyz')
-	assert.equal(harness.getPlayIncrements(), 1)
+	assert.equal(harness.getPlayIncrements(), 0)
 
 	const warmProbe = await send('/song/track-abc.mp3', {
 		headers: { Range: 'bytes=0-1', Origin: 'https://evil.example.com' },
@@ -225,19 +225,19 @@ test('HEAD, iOS bytes=0-1 probe, full matrix (cold + warm), 416 headers, If-Rang
 	assert.equal(warmProbe.headers.get('Content-Range'), 'bytes 0-1/1024')
 	assert.equal(warmProbe.headers.get('Access-Control-Allow-Origin'), null, 'Disallowed origin must not get ACAO')
 	assert.deepEqual(new Uint8Array(await warmProbe.arrayBuffer()), audioBytes.subarray(0, 2))
-	assert.equal(harness.getPlayIncrements(), 1)
+	assert.equal(harness.getPlayIncrements(), 0)
 
 	const warmOpen = await send('/song/track-abc.mp3', { headers: { Range: 'bytes=0-' } })
 	assert.equal(warmOpen.status, 206)
 	assert.equal(warmOpen.headers.get('Content-Range'), 'bytes 0-1023/1024')
 	assert.deepEqual(new Uint8Array(await warmOpen.arrayBuffer()), audioBytes)
-	assert.equal(harness.getPlayIncrements(), 2, 'Warm bytes=0- play start still counts plays')
+	assert.equal(harness.getPlayIncrements(), 0, 'Warm bytes=0- media GET must not increment Plays')
 
 	const warmLargeSuffix = await send('/song/track-abc.mp3', { headers: { Range: 'bytes=-99999' } })
 	assert.equal(warmLargeSuffix.status, 206)
 	assert.equal(warmLargeSuffix.headers.get('Content-Range'), 'bytes 0-1023/1024')
 	assert.deepEqual(new Uint8Array(await warmLargeSuffix.arrayBuffer()), audioBytes)
-	assert.equal(harness.getPlayIncrements(), 2)
+	assert.equal(harness.getPlayIncrements(), 0)
 
 	// Malformed & multipart ranges fall back to full 200 (never silently serving just the first range)
 	for (const badRange of ['bytes=0-1, 2-3', 'bytes=50-10', 'bytes=abc-def', 'items=0-5']) {

@@ -1,9 +1,10 @@
 import { type Context, Hono, type Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { sign } from 'hono/jwt'
-import { setCookie } from 'hono/cookie'
+import { getCookie, setCookie } from 'hono/cookie'
 import { StrKey } from '@stellar/stellar-sdk/base'
 import type { HonoEnv } from '../types'
+import { optionalAuth } from '../middleware/auth'
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server'
 import {
 	assertContractUndeployed,
@@ -17,9 +18,10 @@ import { bytesEqual } from '../utils/bytes'
 
 const auth = new Hono<HonoEnv>()
 
-function withNoStore(response: Response): Response {
+function withNoStore(response: Response, cacheControl = 'no-store'): Response {
 	const headers = new Headers(response.headers)
-	headers.set('Cache-Control', 'no-store')
+	headers.set('Cache-Control', cacheControl)
+	headers.set('CDN-Cache-Control', 'no-store')
 	return new Response(response.body, {
 		status: response.status,
 		statusText: response.statusText,
@@ -28,23 +30,47 @@ function withNoStore(response: Response): Response {
 }
 
 async function enforceAuthNoStore(c: Context<HonoEnv, string>, next: Next) {
+	const cacheControl = c.req.path === '/session' ? 'private, no-store' : 'no-store'
 	try {
 		await next()
 	} catch (err) {
 		if (err instanceof HTTPException) {
-			c.res = withNoStore(err.getResponse())
+			c.res = withNoStore(err.getResponse(), cacheControl)
 			return
 		}
 		throw err
 	}
 
 	if (c.res) {
-		c.res = withNoStore(c.res)
+		c.res = withNoStore(c.res, cacheControl)
 	}
 }
 
 auth.use('/login', enforceAuthNoStore)
 auth.use('/logout', enforceAuthNoStore)
+auth.use('/session', enforceAuthNoStore)
+
+auth.get('/session', optionalAuth, async (c) => {
+	const payload = c.get('jwtPayload')
+	const contractId = typeof payload?.sub === 'string' && payload.sub ? payload.sub : null
+	const keyId = typeof payload?.key === 'string' && payload.key ? payload.key : null
+	if (contractId && keyId) {
+		const username = typeof payload?.usr === 'string' && payload.usr ? payload.usr : null
+		return c.json({ authenticated: true, contractId, keyId, username })
+	}
+
+	// Self-heal stale/expired/post-secret-rotation cookies on first verified check.
+	if (getCookie(c, 'smol_token')) {
+		setCookie(c, 'smol_token', 'noop', {
+			path: '/',
+			secure: true,
+			sameSite: 'Lax',
+			maxAge: 0,
+			domain: '.smol.xyz',
+		})
+	}
+	return c.json({ authenticated: false, contractId: null, keyId: null, username: null })
+})
 
 function isResponseLike(value: unknown): value is RegistrationResponseJSON | AuthenticationResponseJSON {
 	return typeof value === 'object' && value !== null && !Array.isArray(value)

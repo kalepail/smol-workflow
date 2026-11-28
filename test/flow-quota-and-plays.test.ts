@@ -55,7 +55,6 @@ function buildQuotaFlowHarness(options: {
 	userQuotaOverrides?: string
 	globalClassic?: string
 	globalElevenLabs?: string
-	playCountMode?: string
 	playRateLimitPerMinute?: string
 	playCooldownSeconds?: string
 	aisgFetch?: (url: string, init?: RequestInit) => Promise<Response>
@@ -137,7 +136,6 @@ function buildQuotaFlowHarness(options: {
 		USER_QUOTA_OVERRIDES: options.userQuotaOverrides,
 		GLOBAL_DAILY_LIMIT_CLASSIC: options.globalClassic ?? '100',
 		GLOBAL_DAILY_LIMIT_ELEVENLABS: options.globalElevenLabs ?? '50',
-		PLAY_COUNT_MODE: options.playCountMode ?? 'server',
 		PLAY_BEACON_RATE_LIMIT_PER_MINUTE: options.playRateLimitPerMinute ?? '30',
 		PLAY_BEACON_COOLDOWN_SECONDS: options.playCooldownSeconds ?? '30',
 		DURABLE_OBJECT: doNs.namespace,
@@ -894,7 +892,7 @@ test('Coordinated reserve under RPC failures: lost user reply releases by claimI
 	assert.equal(await globalStub.getPendingUserReleaseCount(), 0)
 })
 
-test('Plays: server mode counts on GET and ignores beacons; beacon mode keeps audio D1-free, validates, dedupes, and rate-limits', async () => {
+test('Plays: audio GETs stay D1-free; beacon validates, dedupes, and rate-limits', async () => {
 	const audioBytes = makeAudioBytes(7, 2048)
 	const putTrack = (harness: Harness, track: string, smolId: string) => harness.r2.bucket.put(`${track}.mp3`, audioBytes, {
 		httpMetadata: { contentType: 'audio/mpeg' },
@@ -905,23 +903,7 @@ test('Plays: server mode counts on GET and ignores beacons; beacon mode keeps au
 
 	{
 		Reflect.set(globalThis, 'caches', { default: createMockEdgeCache().cache })
-		const harness = buildQuotaFlowHarness({ playCountMode: 'server' })
-		harness.smolsTable.set('smol-1', { Id: 'smol-1', Song_1: 'track-srv-1', Song_2: null, Plays: 0 })
-		await putTrack(harness, 'track-srv-1', 'smol-1')
-		assert.equal((await harness.send('/song/track-srv-1.mp3')).status, 200)
-		assert.equal(harness.getPlayIncrements(), 1)
-
-		const d1Before = harness.getD1TotalCalls()
-		const res = await harness.send('/plays/track-srv-1', { method: 'POST' })
-		assert.equal(res.status, 202)
-		assert.equal(res.headers.get('Cache-Control'), 'no-store')
-		assert.deepEqual(await res.json(), { ok: true, counted: false, mode: 'server' })
-		assert.equal(harness.getD1TotalCalls(), d1Before, 'Server mode beacon must not write to D1')
-	}
-
-	{
-		Reflect.set(globalThis, 'caches', { default: createMockEdgeCache().cache })
-		const harness = buildQuotaFlowHarness({ playCountMode: 'beacon', playRateLimitPerMinute: '2', playCooldownSeconds: '30' })
+		const harness = buildQuotaFlowHarness({ playRateLimitPerMinute: '2', playCooldownSeconds: '30' })
 		for (const n of [1, 2, 3]) harness.smolsTable.set(`smol-b${n}`, { Id: `smol-b${n}`, Song_1: `track-bcn-${n}`, Song_2: null, Plays: 0 })
 		await putTrack(harness, 'track-bcn-1', 'smol-b1')
 
@@ -966,7 +948,7 @@ test('Plays: server mode counts on GET and ignores beacons; beacon mode keeps au
 })
 
 test('Plays: beacon body is capped at 1 KiB (413, even with X-Play-Id) and concurrent duplicates/bursts are serialized', async () => {
-	const harness = buildQuotaFlowHarness({ playCountMode: 'beacon', playRateLimitPerMinute: '2', playCooldownSeconds: '30' })
+	const harness = buildQuotaFlowHarness({ playRateLimitPerMinute: '2', playCooldownSeconds: '30' })
 	for (const n of [1, 2, 3, 4]) harness.smolsTable.set(`smol-c${n}`, { Id: `smol-c${n}`, Song_1: `track-conc-${n}`, Song_2: null, Plays: 0 })
 
 	// Slow D1 writes so overlapping requests race.

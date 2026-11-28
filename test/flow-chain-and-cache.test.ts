@@ -611,45 +611,42 @@ test('mixtape tags use D1 first and bulk-read only legacy KV rows', async () => 
 	}
 })
 
-test('cold MP3 Range warms one full response and leaves server and beacon count modes intact', async () => {
-	for (const mode of ['server', 'beacon']) {
-		const { env, db, track } = harness()
-		track(TRACK)
-		env.PLAY_COUNT_MODE = mode
-		const r2 = createMockR2Bucket()
-		const edge = createMockEdgeCache()
-		env.SMOL_BUCKET = r2.bucket as unknown as R2Bucket
-		Reflect.set(globalThis, 'caches', { default: edge.cache })
-		const bytes = Uint8Array.from({ length: 1024 }, (_, i) => i % 256)
-		await r2.bucket.put(`song-${TRACK}.mp3`, bytes, { customMetadata: { smolId: TRACK } })
-		const ctx = createMockExecutionContext()
-		const request = (range: string) => app.fetch(new Request(`https://api.smol.xyz/song/song-${TRACK}.mp3`, {
-			headers: { Range: range },
-		}), env, ctx.ctx)
-		try {
-			assert.equal((await request('bytes=0-1')).status, 206)
-			await ctx.flush()
-			assert.equal(edge.stats.putCalls, 0)
+test('cold MP3 Range warms one full response without incrementing D1 Plays', async () => {
+	const { env, db, track } = harness()
+	track(TRACK)
+	const r2 = createMockR2Bucket()
+	const edge = createMockEdgeCache()
+	env.SMOL_BUCKET = r2.bucket as unknown as R2Bucket
+	Reflect.set(globalThis, 'caches', { default: edge.cache })
+	const bytes = Uint8Array.from({ length: 1024 }, (_, i) => i % 256)
+	await r2.bucket.put(`song-${TRACK}.mp3`, bytes, { customMetadata: { smolId: TRACK } })
+	const ctx = createMockExecutionContext()
+	const request = (range: string) => app.fetch(new Request(`https://api.smol.xyz/song/song-${TRACK}.mp3`, {
+		headers: { Range: range },
+	}), env, ctx.ctx)
+	try {
+		assert.equal((await request('bytes=0-1')).status, 206)
+		await ctx.flush()
+		assert.equal(edge.stats.putCalls, 0)
 
-			const [start, seek] = await Promise.all([request('bytes=0-511'), request('bytes=512-')])
-			assert.equal(start.status, 206)
-			assert.equal(seek.status, 206)
-			assert.deepEqual(new Uint8Array(await start.arrayBuffer()), bytes.slice(0, 512))
-			await ctx.flush()
-			assert.equal(edge.stats.putCalls, 1)
-			assert.equal([...edge.entries.values()][0].status, 200)
-			assert.deepEqual([...edge.entries.values()][0].body, bytes)
-			assert.equal(db.prepare('SELECT Plays FROM Smols').get()?.Plays, mode === 'server' ? 1 : 0)
+		const [start, seek] = await Promise.all([request('bytes=0-511'), request('bytes=512-')])
+		assert.equal(start.status, 206)
+		assert.equal(seek.status, 206)
+		assert.deepEqual(new Uint8Array(await start.arrayBuffer()), bytes.slice(0, 512))
+		await ctx.flush()
+		assert.equal(edge.stats.putCalls, 1)
+		assert.equal([...edge.entries.values()][0].status, 200)
+		assert.deepEqual([...edge.entries.values()][0].body, bytes)
+		assert.equal(db.prepare('SELECT Plays FROM Smols').get()?.Plays, 0)
 
-			const gets = r2.stats.getCalls
-			const warm = await request('bytes=10-19')
-			assert.equal(warm.status, 206)
-			assert.deepEqual(new Uint8Array(await warm.arrayBuffer()), bytes.slice(10, 20))
-			assert.equal(r2.stats.getCalls, gets)
-		} finally {
-			Reflect.deleteProperty(globalThis, 'caches')
-			db.close()
-		}
+		const gets = r2.stats.getCalls
+		const warm = await request('bytes=10-19')
+		assert.equal(warm.status, 206)
+		assert.deepEqual(new Uint8Array(await warm.arrayBuffer()), bytes.slice(10, 20))
+		assert.equal(r2.stats.getCalls, gets)
+	} finally {
+		Reflect.deleteProperty(globalThis, 'caches')
+		db.close()
 	}
 })
 

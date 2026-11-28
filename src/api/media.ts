@@ -1,8 +1,7 @@
 import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
-import { parseByteRange, type ParsedByteRange } from '../utils'
-import { getPlayCountMode } from './plays'
+import { parseByteRange } from '../utils'
 import { stripOriginSpecificHeaders } from '../utils/public-cache'
 import { PNG_MAX_INPUT_BYTES, scalePng } from '../utils/png-scale'
 import { isNsfwBlocked } from '../ai/nsfw'
@@ -97,34 +96,6 @@ function matchesIfRange(
 	const parsedIfRange = Date.parse(trimmed)
 	const parsedLastModified = Date.parse(lastModified)
 	return !Number.isNaN(parsedIfRange) && !Number.isNaN(parsedLastModified) && parsedIfRange === parsedLastModified
-}
-
-/**
- * Determine whether a song request represents a real play start.
- * Always evaluated against the ORIGINAL Range header so e.g. a `bytes=0-1` probe
- * with a stale `If-Range` (which legitimately returns full 200) still counts zero plays.
- */
-export function shouldIncrementSongPlays(
-	method: string,
-	parsedRange: ParsedByteRange | null,
-	objectSize: number
-): boolean {
-	if (method === 'HEAD' || objectSize <= 0) {
-		return false
-	}
-	if (!parsedRange || parsedRange.kind === 'ignore') {
-		return true
-	}
-	if (parsedRange.kind !== 'range') {
-		return false
-	}
-	if (parsedRange.isSuffix || parsedRange.offset !== 0) {
-		return false
-	}
-	if (!parsedRange.isOpenEnded && parsedRange.length <= MAX_PROBE_BYTES && objectSize > parsedRange.length) {
-		return false
-	}
-	return true
 }
 
 /**
@@ -255,15 +226,6 @@ function resolveR2Range(
 	return fallback
 }
 
-function recordSongPlay(c: Context<HonoEnv>, musicId: string): void {
-	runInBackground(
-		c,
-		c.env.SMOL_D1.prepare('UPDATE Smols SET Plays = Plays + 1 WHERE Song_1 = ?1 OR Song_2 = ?1')
-			.bind(musicId)
-			.run()
-	)
-}
-
 function notModifiedResponse(baseHeaders: Headers): Response {
 	const headers = new Headers()
 	for (const key of ['ETag', 'Last-Modified', 'Cache-Control', 'Accept-Ranges']) {
@@ -365,10 +327,6 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 							headers.set('Content-Range', `bytes ${parsed.offset}-${parsed.end}/${size}`)
 							headers.set('Content-Length', String(parsed.length))
 
-							if (getPlayCountMode(env) === 'server' && shouldIncrementSongPlays(req.method, originalParsedRange, size)) {
-								recordSongPlay(c, musicId)
-							}
-
 							return new Response(rangeBody, { status: 206, headers })
 						}
 					}
@@ -376,10 +334,6 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 				}
 
 				headers.set('Content-Length', String(size))
-				// Use originalParsedRange so e.g. stale If-Range on bytes=0-1 probe still counts 0 plays!
-				if (getPlayCountMode(env) === 'server' && shouldIncrementSongPlays(req.method, originalParsedRange, size)) {
-					recordSongPlay(c, musicId)
-				}
 
 				return new Response(cached.body, { status: 200, headers })
 			}
@@ -429,10 +383,6 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 			headers.set('Content-Range', `bytes ${resolved.offset}-${resolved.end}/${size}`)
 			headers.set('Content-Length', String(resolved.length))
 
-			if (getPlayCountMode(env) === 'server' && shouldIncrementSongPlays(req.method, originalParsedRange, size)) {
-				recordSongPlay(c, musicId)
-			}
-
 			if (edgeCache && id.endsWith('.mp3') && size <= MAX_RANGE_WARM_BYTES
 				&& (parsed.offset !== 0 || parsed.isOpenEnded || parsed.length > MAX_PROBE_BYTES)) {
 				runInBackground(c, warmSongCache(env, edgeCache, cacheKey, id, musicId))
@@ -467,11 +417,6 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 			headers: stripOriginSpecificHeaders(fullHeaders),
 		})
 		runInBackground(c, edgeCache.put(cacheKey, cacheableResponse))
-	}
-
-	// Preserve originalParsedRange so stale If-Range on a bytes=0-1 probe counts 0 plays!
-	if (getPlayCountMode(env) === 'server' && shouldIncrementSongPlays(req.method, originalParsedRange, object.size)) {
-		recordSongPlay(c, musicId)
 	}
 
 	return new Response(responseBody, {
