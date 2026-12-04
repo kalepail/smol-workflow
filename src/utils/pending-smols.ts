@@ -19,6 +19,7 @@ export async function getPendingSmols(c: Context<HonoEnv>) {
 		SELECT id, title, has_image, status, provider, created_at, updated_at, superseded_by
 		FROM PendingSmols WHERE address = ? AND superseded_by IS NULL
 			AND (status <> 'failed' OR updated_at >= ?)
+			AND NOT EXISTS (SELECT 1 FROM GenerationReceipts WHERE smol_id = PendingSmols.id AND status = 'admitting')
 		ORDER BY created_at DESC, id DESC
 	`).bind(address, new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString()).all()
 	return c.json({ pending: results.map((row) => ({ ...row, has_image: row.has_image === 1 })) })

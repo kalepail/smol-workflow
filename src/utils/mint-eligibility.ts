@@ -155,6 +155,13 @@ export function assertMintEligible(ids: readonly string[], facts: MintFacts): Mi
  */
 export const UNRESOLVED_RECEIPT_PHASES = ['submitting', 'submitted', 'confirmed'] as const
 
+/** SQL guard for deleting a song whose row may still be needed by an admitted mint. */
+export function noOpenMintBatch(id: string) {
+	return `NOT EXISTS (SELECT 1 FROM MintBatchStatus
+		WHERE Phase IN ('existing', 'queued', 'submitting', 'submitted', 'confirmed')
+		AND instr(Ids, '"' || substr(${id}, 1, 12)) > 0)`
+}
+
 /**
  * An unresolved `MintBatchStatus` row whose `Ids` is not a non-empty JSON array of canonical smol
  * ids. Its prefixes cannot be known, so every mint fails closed until the row is reconciled.

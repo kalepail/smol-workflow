@@ -192,7 +192,7 @@ export async function verifyAccountDeletionProof(c: Parameters<typeof nativeSess
 	const user = await c.env.SMOL_D1.prepare(`${selectUser} WHERE u.Address = ?`).bind(address).first<User>()
 	if (!proof.bound || !user || (user.keyId !== null && user.keyId !== keyId)) invalidProof()
 	await verifyNativeAssertion(c.env, user, keyId, response, proof.challenge)
-	return proof
+	return { ...proof, challengeId }
 }
 
 export default iosAuth

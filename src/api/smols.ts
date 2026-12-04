@@ -11,7 +11,7 @@ import { assertActiveAccount } from '../utils/account-status'
 import { catalogFilter, catalogViewer, isModerated, isRestrictedNsfw } from '../utils/moderation'
 import { privateNoStore, readJsonBody, runBackground } from '../utils/http'
 import { publicCache } from '../utils/public-cache'
-import { assertNoUnresolvedMintReceipt, MintIneligible } from '../utils/mint-eligibility'
+import { assertNoUnresolvedMintReceipt, MintIneligible, noOpenMintBatch } from '../utils/mint-eligibility'
 import { isDurableObjectId } from '../utils/durable-object-id'
 import { VIDEO_MAX_MP3_BYTES, VIDEO_MAX_PNG_BYTES } from '../utils/mp4-mux'
 import { videoPublicPath, videoR2Key } from './media'
@@ -627,17 +627,10 @@ async function createSmolGeneration(
 	if (requestKey) {
 		const digest = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(params))))
 			.toString('base64url')
-		await db.batch([
-			db.prepare(`INSERT OR IGNORE INTO GenerationReceipts (owner, request_key, smol_id, status, created_at, request_digest)
-				SELECT ?1, ?2, ?3, 'admitting', ?4, ?5
-				WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`)
-				.bind(ownerAddress, requestKey, instanceId, new Date().toISOString(), digest),
-			db.prepare(`INSERT OR IGNORE INTO PendingSmols (id, address, provider, created_at, updated_at)
-				SELECT smol_id, owner, ?3, created_at, created_at FROM GenerationReceipts
-				WHERE owner = ?1 AND request_key = ?2 AND status = 'admitting'
-					AND NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`)
-				.bind(ownerAddress, requestKey, provider),
-		])
+		await db.prepare(`INSERT OR IGNORE INTO GenerationReceipts (owner, request_key, smol_id, status, created_at, request_digest)
+			SELECT ?1, ?2, ?3, 'admitting', ?4, ?5
+			WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`)
+			.bind(ownerAddress, requestKey, instanceId, new Date().toISOString(), digest).run()
 		const receipt = await readGenerationReceipt(db, ownerAddress, requestKey)
 		if (!receipt) throw new HTTPException(403, { message: 'Account unavailable' })
 		if (receipt.request_digest !== digest) {
@@ -672,7 +665,6 @@ async function createSmolGeneration(
 	if (!reserveResult.ok) {
 		if (!requestKey) await db.prepare('DELETE FROM PendingSmols WHERE id = ?').bind(instanceId).run()
 		if (reserveResult.code === 'quota_exceeded') {
-			if (requestKey) await updatePendingSmol(db, instanceId, { status: 'failed' })
 			return buildQuotaExceededResponse(reserveResult.payload)
 		}
 		throw new HTTPException(409, { message: 'Generation quota conflict; please try again' })
@@ -733,6 +725,14 @@ async function createSmolGeneration(
 		}).catch(() => {})
 		if (!requestKey) await db.prepare('DELETE FROM PendingSmols WHERE id = ?').bind(instanceId).run().catch(() => {})
 		throw err
+	}
+	if (requestKey) {
+		await db.batch([
+			// Older quota rejections left failed cards for receipts that were still admitting.
+			db.prepare(`DELETE FROM PendingSmols WHERE id = ?1 AND status = 'failed'
+				AND EXISTS (SELECT 1 FROM GenerationReceipts WHERE smol_id = ?1 AND status = 'admitting')`).bind(instanceId),
+			insertPendingSmol(db, instanceId, ownerAddress, provider),
+		])
 	}
 
 	let instance: WorkflowInstance | null = null
@@ -906,6 +906,10 @@ export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 			throw new HTTPException(409, { message: 'Published smols cannot be retried with a different provider' })
 		}
 		return c.text(id)
+	}
+	if (await env.SMOL_D1.prepare("SELECT 1 FROM GenerationReceipts WHERE smol_id = ? AND status = 'admitting'")
+		.bind(id).first()) {
+		throw new HTTPException(404, { message: 'Smol not found' })
 	}
 
 	const initialLoad = await loadRetryableSmolState(env, id)
@@ -1817,8 +1821,7 @@ async function assertNotMinting(env: Env, id: string): Promise<void> {
 async function deleteSmolGuarded(env: Env, smol: DeletableSmol, extraGuard = '', extraBindings: unknown[] = []) {
 	// An admitted mint's receipt (song id or 12-hex prefix) blocks the delete in the same atomic batch. The
 	// signer re-checks every target row after recording `submitting`, so whichever commits first wins.
-	const guard = `Id = ?1 AND Mint_Token IS NULL AND Mint_Amm IS NULL${extraGuard} AND NOT EXISTS (SELECT 1 FROM MintBatchStatus
-		WHERE Phase IN ('existing', 'queued', 'submitting', 'submitted', 'confirmed') AND instr(Ids, '"' || substr(?1, 1, 12)) > 0)`
+	const guard = `Id = ?1 AND Mint_Token IS NULL AND Mint_Amm IS NULL${extraGuard} AND ${noOpenMintBatch('?1')}`
 	const statement = (sql: string) => env.SMOL_D1.prepare(sql).bind(smol.Id, ...extraBindings)
 	const playlistTags = await getPlaylistTitlesForSmol(env, smol.Id).then(playlistCacheTags)
 	const results = await env.SMOL_D1.batch([

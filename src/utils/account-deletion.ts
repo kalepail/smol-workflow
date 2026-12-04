@@ -3,6 +3,8 @@ import { purgeCacheByTags } from './cache'
 import { artistSmolsCacheTag, playlistCacheTags } from './cache-tags'
 import { isDurableObjectId } from './durable-object-id'
 import { isWorkflowNotFoundError } from './workflow-errors'
+import { noOpenMintBatch } from './mint-eligibility'
+import { queueSearchDeletionById } from './search'
 
 type CleanupJob = {
 	receipt_id: string
@@ -35,10 +37,21 @@ export async function getAccountDeletion(db: D1Database, id: string) {
 	return receipt && { receiptId: id, status: receipt.pending ? 'deleting' : 'deleted', deletedAt: receipt.deletedAt }
 }
 
-async function cleanJob(env: Env, job: CleanupJob, lease: string) {
+// An open mint leases the song row until the mint workflow records a terminal phase.
+async function reconcileDeletingSong(db: D1Database, id: string, address: string) {
+	const [_, retained] = await db.batch<{ mintOpen: number }>([
+		db.prepare(`DELETE FROM Smols WHERE Id = ?1 AND Address = ?2
+			AND Mint_Token IS NULL AND Mint_Amm IS NULL AND ${noOpenMintBatch('?1')}`).bind(id, address),
+		db.prepare(`SELECT NOT (${noOpenMintBatch('?1')}) AS mintOpen FROM Smols WHERE Id = ?1 AND Address = ?2`)
+			.bind(id, address),
+	])
+	return retained.results[0]
+}
+
+async function cleanJob(env: Env, job: CleanupJob, lease: string): Promise<{ tags: string[]; pending?: boolean }> {
 	const id = job.target_id
-	if (job.kind === 'catalog') return ['public-smols', 'mixtapes', artistSmolsCacheTag(id)]
-	if (job.kind === 'mixtape') return [`mixtape:${id}`]
+	if (job.kind === 'catalog') return { tags: ['public-smols', 'mixtapes', artistSmolsCacheTag(id)] }
+	if (job.kind === 'mixtape') return { tags: [`mixtape:${id}`] }
 	if (job.kind === 'pending') {
 		try {
 			const instance = await env.WORKFLOW.get(id)
@@ -49,6 +62,16 @@ async function cleanJob(env: Env, job: CleanupJob, lease: string) {
 		}
 	}
 	const data = JSON.parse(job.data) as SongCleanup
+	if (job.kind === 'smol') {
+		const retained = await reconcileDeletingSong(env.SMOL_D1, id, data.address)
+		if (retained) {
+			await queueSearchDeletionById(env, id)
+			const tags = [artistSmolsCacheTag(data.address), 'public-smols', 'mixtapes',
+				`smol:${id}:anonymous`, `smol:${id}:media`, ...await playlistCacheTags(data.playlists ?? [])]
+			for (const take of [data.song1, data.song2]) if (take) tags.push(`song:${take}:media`)
+			return { tags, pending: Boolean(retained.mintOpen) }
+		}
+	}
 	if (!data.musicIds) {
 		const kv = await env.SMOL_KV.get<WorkflowSteps>(id, 'json')
 		const steps = isDurableObjectId(id)
@@ -65,7 +88,7 @@ async function cleanJob(env: Env, job: CleanupJob, lease: string) {
 	const tags = await cleanDeletedSmol(env, {
 		Id: id, Address: data.address, Song_1: data.song1 ?? null, Song_2: data.song2 ?? null,
 	}, data.musicIds)
-	return [...tags, ...await playlistCacheTags(data.playlists ?? [])]
+	return { tags: [...tags, ...await playlistCacheTags(data.playlists ?? [])] }
 }
 
 /** The request drains due work immediately. The scheduled handler retries interrupted or failed jobs. */
@@ -83,7 +106,7 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 	`).bind(lease, now, receiptId ?? null).all<CleanupJob>()
 	const completed = (await Promise.all(claim.results.map(async (job) => {
 		try {
-			return { job, tags: await cleanJob(env, job, lease) }
+			return { job, ...await cleanJob(env, job, lease) }
 		} catch (error) {
 			console.warn('Account deletion cleanup will retry:', job.kind, error)
 			return null
@@ -91,7 +114,9 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 	}))).filter((entry) => entry !== null)
 	if (!completed.length) return
 	const purged = await purgeCacheByTags(completed.flatMap(({ tags }) => tags))
-	await db.batch(completed.map(({ job }) => {
+	const finished = completed.filter(({ pending }) => !pending)
+	if (!finished.length) return
+	await db.batch(finished.map(({ job }) => {
 		const key = [job.receipt_id, job.kind, job.target_id, lease]
 		const retryAt = Date.parse(job.deleted_at) + CATALOG_CACHE_GRACE_MS
 		if (purged || retryAt <= nowMs) {

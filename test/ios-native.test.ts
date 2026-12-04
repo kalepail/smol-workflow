@@ -405,7 +405,21 @@ test('a denied or interrupted admission resumes against its original receipt and
 	assert.equal((await submit()).status, 429)
 	const receipt = h.db.prepare('SELECT smol_id, status FROM GenerationReceipts').get()!
 	assert.equal(receipt.status, 'admitting')
-	assert.equal(h.db.prepare('SELECT id FROM PendingSmols').get()?.id, receipt.smol_id)
+	const id = String(receipt.smol_id)
+	const pending = () => h.request('/v1/ios/created/pending', { token: owner.token }).then((res) => res.json())
+	const retry = (token: string) => h.request(`/v1/ios/generations/${id}/retry`, { method: 'POST', token })
+	assert.equal(h.db.prepare('SELECT id FROM PendingSmols').get(), undefined)
+	assert.deepEqual(await pending(), { pending: [] })
+	assert.equal((await retry(owner.token)).status, 404)
+	assert.deepEqual(await h.request('/v1/ios/generations/compose-two', { token: owner.token }).then((res) => res.json()), {
+		smolId: id, status: 'admitting',
+	})
+
+	// A quota rejection recorded before this release must not surface a ghost card either.
+	const now = new Date().toISOString()
+	h.db.prepare(`INSERT INTO PendingSmols (id, address, status, created_at, updated_at) VALUES (?, ?, 'failed', ?, ?)`)
+		.run(id, owner.address, now, now)
+	assert.deepEqual(await pending(), { pending: [] })
 
 	h.environment.DAILY_LIMIT_CLASSIC = '10'
 	const originalCreate = h.environment.WORKFLOW.create.bind(h.environment.WORKFLOW)
@@ -415,11 +429,13 @@ test('a denied or interrupted admission resumes against its original receipt and
 		return originalCreate(options)
 	}
 	assert.equal((await submit()).status, 503)
+	assert.deepEqual(await pending(), { pending: [] })
+	assert.equal((await retry(owner.token)).status, 404)
 	const accepted = await submit()
 	assert.equal(accepted.status, 200)
 	assert.deepEqual(await accepted.json(), { smolId: receipt.smol_id })
-	const id = String(receipt.smol_id)
-	const retry = (token: string) => h.request(`/v1/ios/generations/${id}/retry`, { method: 'POST', token })
+	assert.equal(h.db.prepare('SELECT status FROM PendingSmols WHERE id = ?').get(id)?.status, 'queued')
+	assert.equal((await pending() as { pending: { id: string }[] }).pending[0]?.id, id)
 	assert.equal((await retry(other.token)).status, 404)
 	assert.deepEqual(await retry(owner.token).then((r) => r.json()), { smolId: id })
 	h.workflows.get(id)!.status = 'errored'
@@ -622,6 +638,88 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	}, empty.token)
 	assert.equal(emptyDeletion.status, 200)
 	assert.equal((await emptyDeletion.json() as { status: string }).status, 'deleted')
+})
+
+test('the deletion challenge is a bearer-free receipt only after one concurrent approval commits', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	const challenge = await h.challenge('delete-account', owner.token)
+	const receiptPath = `/v1/ios/account/deletions/${challenge.challengeId}`
+	assert.equal((await h.request(receiptPath)).status, 404)
+	const remove = (response: unknown) => h.request('/v1/ios/account', {
+		method: 'DELETE', token: owner.token, body: { challengeId: challenge.challengeId, response },
+	})
+	assert.equal((await remove(passkey().assertion(challenge.challenge))).status, 400)
+	assert.equal((await h.request(receiptPath)).status, 404)
+
+	// Both valid proofs finish verification before either deletion batch is allowed to commit.
+	let arrived = 0
+	let release!: () => void
+	const ready = new Promise<void>((resolve) => { release = resolve })
+	h.hooks.onStatement = async (sql) => {
+		if (!sql.includes('INSERT INTO AccountStatus')) return
+		if (++arrived === 2) release()
+		await ready
+	}
+	const assertion = owner.assertion(challenge.challenge)
+	const responses = await Promise.all([remove(assertion), remove(assertion)])
+	assert.deepEqual(responses.map((res) => res.status).sort(), [200, 400])
+	// The client already knows this path even if it never receives either DELETE response body.
+	const lookup = await h.request(receiptPath)
+	assert.equal(lookup.status, 200)
+	const receipt = await lookup.json() as { receiptId: string; status: string; deletedAt: string }
+	assert.equal(receipt.receiptId, challenge.challengeId)
+	assert.equal(receipt.status, 'deleted')
+	assert.deepEqual(await responses.find((res) => res.ok)!.json(), receipt)
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS count FROM AccountDeletionReceipts').get()?.count, 1)
+})
+
+test('account deletion hides unresolved mint tracks and waits to erase failed mints or retain confirmed rows', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	const failed = 'a'.repeat(64)
+	const confirmed = 'b'.repeat(64)
+	for (const id of [failed, confirmed]) {
+		h.smol(id, owner.address)
+		await h.bucket.bucket.put(`${id}-music.mp3`, 'music bytes')
+		await h.bucket.bucket.put(`${id}.png`, 'cover bytes')
+		h.db.prepare("INSERT INTO MintBatchStatus (Workflow_Id, Address, Ids, Phase) VALUES (?, ?, ?, 'submitted')")
+			.run(id, owner.address, JSON.stringify([id]))
+		assert.equal((await h.request(`/v1/ios/smols/${id}`)).status, 200)
+	}
+	const challenge = await h.challenge('delete-account', owner.token)
+	const removed = await h.request('/v1/ios/account', { method: 'DELETE', token: owner.token,
+		body: { challengeId: challenge.challengeId, response: owner.assertion(challenge.challenge) } })
+	assert.equal(removed.status, 202)
+	const receiptPath = `/v1/ios/account/deletions/${challenge.challengeId}`
+	const deletionStatus = () => h.request(receiptPath).then((res) => res.json() as Promise<{ status: string }>)
+	for (const id of [failed, confirmed]) {
+		assert.equal(h.db.prepare('SELECT Public FROM Smols WHERE Id = ?').get(id)?.Public, 0)
+		assert.equal((await h.request(`/v1/ios/smols/${id}`)).status, 404)
+		assert.equal((await h.request(`/song/${id}-music.mp3`)).status, 404)
+		assert.ok(await h.bucket.bucket.head(`${id}-music.mp3`))
+	}
+	const { runAccountDeletionCleanup } = await import('../src/utils/account-deletion')
+	const later = Date.now() + 6 * 60_000
+	await runAccountDeletionCleanup(h.environment, challenge.challengeId, later)
+	assert.equal((await deletionStatus()).status, 'deleting', 'the receipt stays pending beyond cache expiry')
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS count FROM Smols').get()?.count, 2)
+
+	h.db.prepare("UPDATE MintBatchStatus SET Phase = 'failed' WHERE Workflow_Id = ?").run(failed)
+	h.db.prepare("UPDATE Smols SET Mint_Token = 'token', Mint_Amm = 'pool' WHERE Id = ?").run(confirmed)
+	h.db.prepare("UPDATE MintBatchStatus SET Phase = 'confirmed' WHERE Workflow_Id = ?").run(confirmed)
+	await runAccountDeletionCleanup(h.environment, challenge.challengeId, later + 6 * 60_000)
+	assert.equal((await deletionStatus()).status, 'deleting', 'mint persistence must finish')
+	assert.equal(h.db.prepare('SELECT Id FROM Smols WHERE Id = ?').get(failed), undefined)
+	assert.equal(await h.bucket.bucket.head(`${failed}-music.mp3`), null)
+	assert.equal(await h.bucket.bucket.head(`${failed}.png`), null)
+	assert.ok(h.messages.some((message) => message.type === 'delete' && message.smolId === failed))
+
+	h.db.prepare("UPDATE MintBatchStatus SET Phase = 'persisted' WHERE Workflow_Id = ?").run(confirmed)
+	await runAccountDeletionCleanup(h.environment, challenge.challengeId, later + 12 * 60_000)
+	assert.equal((await deletionStatus()).status, 'deleted')
+	assert.equal(h.db.prepare('SELECT Mint_Token FROM Smols WHERE Id = ?').get(confirmed)?.Mint_Token, 'token')
+	assert.equal((await h.request(`/v1/ios/smols/${confirmed}`)).status, 404)
 })
 
 test('native signup can retry before commit and its passkey can use a bound web login', async (t) => {

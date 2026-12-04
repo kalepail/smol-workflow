@@ -10,6 +10,7 @@ import { queueSearchDeletionById, queueSearchIndexingById } from '../utils/searc
 import { getPlaylistTitlesForSmol, type DeletableSmol } from './smols'
 import { verifyAccountDeletionProof } from './ios-auth'
 import { getAccountDeletion, runAccountDeletionCleanup } from '../utils/account-deletion'
+import { noOpenMintBatch } from '../utils/mint-eligibility'
 
 const safety = new Hono<HonoEnv>()
 export const moderationAdmin = new Hono<HonoEnv>()
@@ -179,54 +180,58 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 	const db = c.env.SMOL_D1
 	const { address, sid } = nativeSession(c)
 	const now = new Date().toISOString()
-	const receiptId = crypto.randomUUID()
-	// Preserve the same in-flight mint guard as the existing song deletion route.
-	const unminted = `SELECT s.Id FROM Smols s WHERE s.Address = ?1 AND s.Mint_Token IS NULL AND s.Mint_Amm IS NULL
-		AND NOT EXISTS (SELECT 1 FROM MintBatchStatus WHERE Phase IN ('existing', 'queued', 'submitting', 'submitted', 'confirmed')
-			AND instr(Ids, '"' || substr(s.Id, 1, 12)) > 0)`
-	const admitted = "EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status = 'deleted' AND reason = ?2)"
-	const guarded = (sql: string) => db.prepare(`${sql} AND ${admitted}`).bind(address, receiptId)
+	const receiptId = proof.challengeId
+	// Only the request that consumed the challenge may create the receipt and enqueue cleanup.
+	const attemptId = crypto.randomUUID()
+	const unminted = 'SELECT s.Id FROM Smols s WHERE s.Address = ?1 AND s.Mint_Token IS NULL AND s.Mint_Amm IS NULL'
+	const pending = `SELECT id FROM PendingSmols WHERE address = ?1
+		UNION SELECT smol_id FROM GenerationReceipts WHERE owner = ?1 AND status = 'admitting'`
+	const admitted = `EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status = 'deleted' AND reason = ?2)
+		AND EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ?2 AND consumption_id = ?3)`
+	const guarded = (sql: string) => db.prepare(`${sql} AND ${admitted}`).bind(address, receiptId, attemptId)
 	const enqueue = (kind: string, query: string) => db.prepare(`
 		INSERT INTO AccountDeletionCleanup (receipt_id, kind, target_id, data, next_attempt_at)
-		SELECT ?2, '${kind}', job.target_id, job.data, ?3 FROM (${query}) job WHERE ${admitted}
-	`).bind(address, receiptId, now)
+		SELECT ?2, '${kind}', job.target_id, job.data, ?4 FROM (${query}) job WHERE ${admitted}
+	`).bind(address, receiptId, attemptId, now)
 	const [, deletion, , publishedJobs, pendingJobs, mixtapeJobs, catalogJobs] = await db.batch([
-		proof.claim(receiptId),
+		proof.claim(attemptId),
 		db.prepare(`INSERT INTO AccountStatus (address, status, reason, updated_at)
-			SELECT ?1, 'deleted', ?2, ?3 WHERE EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ?4 AND consumption_id = ?2)
-			AND EXISTS (SELECT 1 FROM NativeSessions WHERE sid = ?5 AND address = ?1 AND revoked_at IS NULL AND expires_at > ?3)
+			SELECT ?1, 'deleted', ?2, ?4 WHERE EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ?2 AND consumption_id = ?3)
+			AND EXISTS (SELECT 1 FROM NativeSessions WHERE sid = ?5 AND address = ?1 AND revoked_at IS NULL AND expires_at > ?4)
 			ON CONFLICT (address) DO UPDATE SET status = 'deleted', reason = excluded.reason, updated_at = excluded.updated_at
-			WHERE AccountStatus.status = 'active'`).bind(address, receiptId, now, body.challengeId, sid),
-		db.prepare(`INSERT INTO AccountDeletionReceipts (id, deleted_at) SELECT ?2, ?3 WHERE ${admitted}`)
-			.bind(address, receiptId, now),
+			WHERE AccountStatus.status = 'active'`).bind(address, receiptId, attemptId, now, sid),
+		db.prepare(`INSERT INTO AccountDeletionReceipts (id, deleted_at) SELECT ?2, ?4 WHERE ${admitted}`)
+			.bind(address, receiptId, attemptId, now),
 		enqueue('smol', `SELECT s.Id AS target_id, json_object('address', ?1, 'song1', s.Song_1, 'song2', s.Song_2,
 			'playlists', (SELECT json_group_array(Title) FROM Playlists WHERE Id = s.Id)) AS data
 			FROM Smols s WHERE s.Id IN (${unminted})`),
-		enqueue('pending', "SELECT id AS target_id, json_object('address', ?1) AS data FROM PendingSmols WHERE address = ?1"),
+		enqueue('pending', `SELECT id AS target_id, json_object('address', ?1) AS data FROM (${pending})`),
 		enqueue('mixtape', "SELECT Id AS target_id, '{}' AS data FROM Mixtapes WHERE Address = ?1"),
 		enqueue('catalog', `SELECT ?1 AS target_id, '{}' AS data
 			WHERE EXISTS (SELECT 1 FROM Smols WHERE Address = ?1) OR EXISTS (SELECT 1 FROM Mixtapes WHERE Address = ?1)`),
-		db.prepare(`UPDATE NativeSessions SET revoked_at = ?3 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
-			.bind(address, receiptId, now),
+		db.prepare(`UPDATE NativeSessions SET revoked_at = ?4 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
+			.bind(address, receiptId, attemptId, now),
 		guarded(`DELETE FROM Likes WHERE (Address = ?1 OR Id IN (${unminted}))`),
 		guarded(`DELETE FROM Playlists WHERE Id IN (${unminted})`),
 		guarded('DELETE FROM MixtapeRetryClaim WHERE Mixtape_Id IN (SELECT Id FROM Mixtapes WHERE Address = ?1)'),
 		guarded('DELETE FROM Mixtapes WHERE Address = ?1'),
 		guarded('DELETE FROM DevicePushTokens WHERE address = ?1'),
 		guarded('DELETE FROM BlockedUsers WHERE (blocker_address = ?1 OR blocked_address = ?1)'),
-		guarded('DELETE FROM GenerationReceipts WHERE owner = ?1'),
 		guarded("UPDATE Users SET Username = 'Deleted account' WHERE Address = ?1"),
 		// Media tombstones cover old share URLs and warm edge cache entries during asset cleanup.
 		db.prepare(`INSERT INTO ContentModeration (target_id, status, reason, updated_at)
-			SELECT Id, 'removed', 'account_deleted', ?3 FROM (
-				${unminted} UNION SELECT id FROM PendingSmols WHERE address = ?1
+			SELECT Id, 'removed', 'account_deleted', ?4 FROM (
+				${unminted} UNION ${pending}
 				UNION SELECT 'audio:' || Song_1 FROM Smols WHERE Id IN (${unminted})
 				UNION SELECT 'audio:' || Song_2 FROM Smols WHERE Id IN (${unminted}) AND Song_2 IS NOT NULL
 			) WHERE ${admitted} AND Id IS NOT NULL
 			ON CONFLICT (target_id) DO UPDATE SET status = 'removed', reason = 'account_deleted', updated_at = excluded.updated_at`)
-			.bind(address, receiptId, now),
+			.bind(address, receiptId, attemptId, now),
+		guarded('DELETE FROM GenerationReceipts WHERE owner = ?1'),
 		guarded('DELETE FROM PendingSmols WHERE address = ?1'),
-		guarded(`DELETE FROM Smols WHERE Id IN (${unminted})`),
+		guarded(`DELETE FROM Smols WHERE Id IN (${unminted} AND ${noOpenMintBatch('s.Id')})`),
+		// The remaining unminted rows are hidden while their mint receipts reconcile.
+		guarded(`UPDATE Smols SET Public = 0 WHERE Id IN (${unminted})`),
 		guarded('UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1'),
 	])
 	if (!deletion.meta.changes) return c.json({ error: 'Invalid proof or account unavailable' }, 400)
