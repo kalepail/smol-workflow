@@ -27,6 +27,7 @@ import { processSearchQueue, processSearchDLQ, runSearchBackfillCron } from './u
 import { allowedCorsOrigin } from './utils/cors'
 import { pruneAuthRecords } from './utils/auth-prune'
 import { pruneExpiredMintBatchStatus } from './utils/mint-status-prune'
+import { runAccountDeletionCleanup } from './utils/account-deletion'
 
 export const app = new Hono<HonoEnv>()
 
@@ -47,7 +48,7 @@ app.use('*', async (c, next) => {
 })
 
 app.use('/v1/ios/*', privateNoStore, async (c, next) => {
-	if (c.env.NATIVE_API_ENABLED === 'false') return c.json({ error: 'Native API disabled' }, 503)
+	if (c.env.NATIVE_API_ENABLED === 'false') return c.json({ error: 'Native API disabled', code: 'NATIVE_API_DISABLED' }, 503)
 	return next()
 })
 
@@ -103,6 +104,12 @@ const handler = {
 	},
 	scheduled: (_controller, env, ctx) => {
 		ctx.waitUntil(runSearchBackfillCron(env))
+		ctx.waitUntil(runAccountDeletionCleanup(env).catch((error) => console.warn('Account deletion cleanup failed:', error)))
+		const now = Date.now()
+		ctx.waitUntil(env.SMOL_D1.batch([
+			env.SMOL_D1.prepare('DELETE FROM PlayReceipts WHERE expires_at <= ?').bind(now),
+			env.SMOL_D1.prepare('DELETE FROM ViewReceipts WHERE expires_at <= ?').bind(now),
+		]).catch((error) => console.warn('Playback receipt pruning failed:', error)))
 		ctx.waitUntil(pruneAuthRecords(env.SMOL_D1).catch((error) => {
 			console.warn('Auth record pruning failed:', error instanceof Error ? error.name : 'UnknownError')
 		}))

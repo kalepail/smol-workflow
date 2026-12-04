@@ -22,6 +22,7 @@ const nativeSecret = 'native-fixture-key'
 const adminSecret = 'admin-fixture-key'
 const schema = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
 const migration = readFileSync(new URL('../migrations/0005_ios_native.sql', import.meta.url), 'utf8')
+const wireMigration = readFileSync(new URL('../migrations/0006_ios_wire_fixes.sql', import.meta.url), 'utf8')
 
 let worker: typeof import('../src/index')
 let stubs: ReturnType<typeof installCloudflareStubs>
@@ -125,7 +126,7 @@ function setup(t: TestContext) {
 	return { db, d1, hooks, environment, request, challenge, signup, smol, workflows, messages, bucket, kv, durable, quota }
 }
 
-test('migration 0005 preserves address-only users and matches the fresh schema', () => {
+test('native migrations preserve address-only users and match the fresh schema', () => {
 	const upgraded = new DatabaseSync(':memory:')
 	const fresh = new DatabaseSync(':memory:')
 	try {
@@ -133,9 +134,11 @@ test('migration 0005 preserves address-only users and matches the fresh schema',
 			CREATE UNIQUE INDEX idx_users_address_unique ON Users(Address);
 			INSERT INTO Users VALUES ('Legacy', 'legacy-address');`)
 		upgraded.exec(migration)
+		upgraded.exec(wireMigration)
 		fresh.exec(schema)
 		const tables = ['Users', 'AuthChallenges', 'NativeSessions', 'AccountStatus', 'PendingSmols',
-			'GenerationReceipts', 'UserReports', 'BlockedUsers', 'ContentModeration', 'DevicePushTokens']
+			'GenerationReceipts', 'UserReports', 'BlockedUsers', 'ContentModeration', 'DevicePushTokens',
+			'AccountDeletionReceipts', 'AccountDeletionCleanup', 'PlayReceipts', 'ViewReceipts']
 		for (const table of tables) {
 			assert.deepEqual(fresh.prepare(`PRAGMA table_info(${table})`).all(), upgraded.prepare(`PRAGMA table_info(${table})`).all(), table)
 		}
@@ -311,7 +314,7 @@ test('native route allowlist, kill switch and channel isolation reject cookies a
 	for (const [method, path] of [['GET', '/v1/ios/config'], ['OPTIONS', '/v1/ios/smols'], ['GET', '/v1/ios/unknown']]) {
 		const disabled = await h.request(path, { method })
 		assert.equal(disabled.status, 503)
-		assert.deepEqual(await disabled.json(), { error: 'Native API disabled' })
+		assert.deepEqual(await disabled.json(), { error: 'Native API disabled', code: 'NATIVE_API_DISABLED' })
 	}
 })
 
@@ -521,6 +524,13 @@ test('reports and admin takedowns block cold and warm media, while shared audio 
 
 test('account deletion checks proof purpose, revokes both channels, removes app data and prevents republishing', async (t) => {
 	const h = setup(t)
+	stubs.env.CF_API_TOKEN = 'fixture-cache-token'
+	stubs.env.CF_ZONE_ID = 'fixture-zone'
+	t.after(() => {
+		delete stubs.env.CF_API_TOKEN
+		delete stubs.env.CF_ZONE_ID
+	})
+	t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true }))
 	const owner = await h.signup()
 	const other = await h.signup()
 	const web = await createAuthToken(owner.address, secret)
@@ -534,6 +544,14 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	h.smol('minted', owner.address, 'minted-take', 1, 'collectible')
 	h.smol('keep-other', other.address)
 	await h.bucket.bucket.put('erased-take.mp3', 'music bytes')
+	await h.bucket.bucket.put('extra-take.mp3', 'music bytes')
+	h.kv.set('erased', JSON.stringify({ songs: [{ music_id: 'extra-take' }] }))
+	const queueSend = h.environment.SEARCH_QUEUE.send.bind(h.environment.SEARCH_QUEUE)
+	let failCleanup = true
+	h.environment.SEARCH_QUEUE.send = async (job) => {
+		if (job.smolId === 'erased' && failCleanup) throw new Error('search temporarily unavailable')
+		await queueSend(job)
+	}
 	h.db.prepare('INSERT INTO Mixtapes (Id, Title, Desc, Smols, Address) VALUES (?, ?, ?, ?, ?)')
 		.run('owner-mix', 'Mix', '', 'erased,minted', owner.address)
 	h.db.prepare('INSERT INTO Likes VALUES (?, ?)').run('erased', other.address)
@@ -550,14 +568,24 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	})
 	assert.equal(secondSession.status, 200)
 	const bearer = (await secondSession.json() as { token: string }).token
+	assert.equal((await h.request('/v1/ios/auth/challenge', { method: 'POST', body: { purpose: 'delete-account' } })).status, 401)
+	assert.equal((await send('/account', 'DELETE', { confirm: true })).status, 400)
 	assert.equal((await send('/account', 'DELETE', { confirm: false })).status, 400)
 	assert.equal((await send('/account', 'DELETE', { challengeId: target.challengeId, response: owner.assertion(target.challenge) })).status, 400)
 	const confirmation = await h.challenge('delete-account', owner.token)
 	const proof = { challengeId: confirmation.challengeId, response: owner.assertion(confirmation.challenge) }
 	assert.equal((await send('/account', 'DELETE', proof, other.token)).status, 400)
+	assert.equal((await send('/account', 'DELETE', { ...proof, response: other.assertion(confirmation.challenge) })).status, 400)
+	h.db.prepare('UPDATE AuthChallenges SET expires_at = ? WHERE id = ?').run('2000-01-01', confirmation.challengeId)
+	assert.equal((await send('/account', 'DELETE', proof)).status, 400)
+	h.db.prepare('UPDATE AuthChallenges SET expires_at = ? WHERE id = ?').run(confirmation.expiresAt, confirmation.challengeId)
 	const removed = await send('/account', 'DELETE', proof)
-	assert.equal(removed.status, 200, await removed.clone().text())
-	assert.equal((await removed.json() as { status: string }).status, 'deleted')
+	assert.equal(removed.status, 202, await removed.clone().text())
+	const receipt = await removed.json() as { receiptId: string; status: string; deletedAt: string }
+	assert.equal(receipt.status, 'deleting')
+	const receiptPath = `/v1/ios/account/deletions/${receipt.receiptId}`
+	assert.deepEqual(await (await h.request(receiptPath)).json(), receipt)
+	assert.equal((await send('/account', 'DELETE', proof)).status, 401)
 	for (const token of [owner.token, bearer]) assert.equal((await send('/session', 'GET', undefined, token)).status, 401)
 	assert.equal((await h.request('/created', { token: web })).status, 403)
 	const nonce = await h.challenge('signin')
@@ -579,6 +607,198 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 		requestedProvider: 'aisonggenerator', actualProvider: 'aisonggenerator',
 	}), /publication blocked/)
 
-	const confirm = await send('/account', 'DELETE', { confirm: true }, other.token)
-	assert.equal(confirm.status, 200)
+	failCleanup = false
+	const { runAccountDeletionCleanup } = await import('../src/utils/account-deletion')
+	await runAccountDeletionCleanup(h.environment, undefined, Date.now() + 6 * 60_000)
+	assert.deepEqual(await (await h.request(receiptPath)).json(), { ...receipt, status: 'deleted' })
+	assert.equal(h.messages.some((message) => message.type === 'delete' && message.smolId === 'erased'), true)
+	assert.equal(await h.bucket.bucket.head('extra-take.mp3'), null)
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AccountDeletionCleanup').get()?.n, 0)
+})
+
+test('native signup can retry before commit and its passkey can use a bound web login', async (t) => {
+	const h = setup(t)
+	const key = passkey()
+	const nonce = await h.challenge('signup')
+	const body = { type: 'signup', challengeId: nonce.challengeId, response: key.registration(nonce.challenge), username: 'Pixel.42' }
+	const exchange = (username = body.username) => h.request('/v1/ios/auth/exchange', { method: 'POST', body: { ...body, username } })
+	assert.equal((await exchange('invalid name')).status, 400)
+	const readEntries = h.environment.KALE_WORKER.readEntries
+	h.environment.KALE_WORKER.readEntries = async () => { throw new Error('temporary chain outage') }
+	assert.equal((await exchange()).status, 503)
+	h.environment.KALE_WORKER.readEntries = readEntries
+	h.hooks.onStatement = (sql) => {
+		if (sql.includes('INSERT INTO NativeSessions')) throw new Error('temporary D1 outage')
+	}
+	assert.equal((await exchange()).status, 500)
+	h.hooks.onStatement = undefined
+	assert.equal(h.db.prepare('SELECT consumed_at FROM AuthChallenges WHERE id = ?').get(nonce.challengeId)?.consumed_at, null)
+	assert.equal((await exchange()).status, 200)
+	assert.equal((await exchange()).status, 400)
+	const web = await h.challenge('signin', undefined, '')
+	const connect = (challenge: string, challengeId?: string) => h.request('/login', {
+		method: 'POST', headers: { Origin: origin },
+		body: { type: 'connect', contractId: key.address, keyId: key.keyId, challengeId, response: key.assertion(challenge) },
+	})
+	assert.equal((await connect(randomBytes(32).toString('base64url'))).status, 400)
+	assert.equal((await connect(web.challenge, web.challengeId)).status, 200)
+	assert.equal((await connect(web.challenge, web.challengeId)).status, 400)
+})
+
+test('native key outages preserve sessions and offline revocation affects only the ticket session', async (t) => {
+	const h = setup(t)
+	const old = await h.signup()
+	const current = await h.signup()
+	for (const invalid of [undefined, secret, adminSecret]) {
+		h.environment.NATIVE_JWT_SECRET = invalid
+		const response = await h.request('/v1/ios/session', { token: old.token })
+		assert.equal(response.status, 503)
+		assert.equal((await response.json() as { code: string }).code, 'NATIVE_AUTH_UNAVAILABLE')
+		assert.equal((await h.request('/v1/ios/smols')).status, 200)
+	}
+	h.environment.NATIVE_JWT_SECRET = nativeSecret
+	const revoke = (ticket: string) => h.request('/v1/ios/auth/revoke', {
+		method: 'POST', token: current.token, body: { ticket },
+	})
+	assert.equal((await revoke(await createAuthToken(old.address, secret))).status, 401)
+	assert.equal((await revoke(old.token)).status, 204)
+	assert.equal((await revoke(old.token)).status, 204)
+	assert.equal((await h.request('/v1/ios/session', { token: old.token })).status, 401)
+	assert.equal((await h.request('/v1/ios/session', { token: current.token })).status, 200)
+})
+
+test('native likes and SMOL setters are idempotent and preserve visibility, ownership and moderation guards', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	const other = await h.signup()
+	h.smol('song', owner.address, 'take1')
+	h.smol('minted', owner.address, 'minted-take', 1, 'collectible')
+	h.db.prepare("UPDATE Smols SET Song_2 = 'take2' WHERE Id = 'song'").run()
+	const send = (path: string, method: string, body?: unknown, token = owner.token) =>
+		h.request(`/v1/ios${path}`, { method, body, token })
+	const like = (method: string, token?: string) => send('/likes/song', method, undefined, token)
+	for (const response of await Promise.all([like('PUT'), like('PUT'), like('PUT', other.token)])) assert.equal(response.status, 204)
+	assert.deepEqual(await (await send('/likes', 'GET')).json(), ['song'])
+	for (const response of await Promise.all([like('DELETE'), like('DELETE')])) assert.equal(response.status, 204)
+	assert.deepEqual(await (await send('/likes', 'GET', undefined, other.token)).json(), ['song'])
+	const legacy = await createAuthToken(other.address, secret)
+	assert.equal((await h.request('/likes/song', { method: 'PUT', token: legacy })).status, 204)
+	assert.deepEqual(await (await send('/likes', 'GET', undefined, other.token)).json(), [])
+
+	assert.equal((await send('/smols/song', 'PUT', { public: 'false' })).status, 400)
+	assert.equal((await send('/smols/song', 'PUT', { public: false }, other.token)).status, 404)
+	assert.equal((await send('/smols/minted', 'PUT', { public: false })).status, 409)
+	assert.equal((await send('/smols/song', 'PUT', { public: false })).status, 204)
+	assert.equal((await send('/smols/song', 'PUT', { public: false })).status, 204)
+	assert.equal(h.db.prepare("SELECT Public FROM Smols WHERE Id = 'song'").get()?.Public, 0)
+	assert.equal((await send('/smols/song', 'PUT', { public: true })).status, 400)
+	h.kv.set('song', JSON.stringify({ nsfw: { safe: true, categories: [] } }))
+	assert.equal((await send('/smols/song', 'PUT', { public: true })).status, 204)
+	assert.equal((await send('/smols/song', 'PUT', { public: true })).status, 204)
+	assert.equal((await send('/smols/song/take1', 'PUT')).status, 204)
+	assert.equal((await send('/smols/song/take2', 'PUT')).status, 204)
+	assert.equal((await send('/smols/song/take2', 'PUT')).status, 204)
+	assert.equal((await send('/smols/song/foreign', 'PUT')).status, 404)
+	assert.equal((await send('/smols/song/take2', 'PUT', undefined, other.token)).status, 404)
+	assert.equal(h.db.prepare("SELECT Song_1 FROM Smols WHERE Id = 'song'").get()?.Song_1, 'take2')
+
+	await send('/smols/song', 'PUT', { public: false })
+	h.db.prepare("INSERT INTO ContentModeration VALUES ('song', 'held', NULL, '')").run()
+	assert.equal((await send('/smols/song', 'PUT', { public: true })).status, 409)
+	assert.equal((await like('PUT')).status, 404)
+	assert.equal((await like('DELETE')).status, 204)
+})
+
+test('native reports replay the original receipt per reporter and reject different reports under the same key', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	const other = await h.signup()
+	const body = { targetType: 'song', targetId: 'smol', reason: 'spam', detail: 'repeated content' }
+	const report = (token = owner.token, details = body.detail) => h.request('/v1/ios/reports', {
+		method: 'POST', token, headers: { 'Idempotency-Key': 'same-key' }, body: { ...body, detail: details },
+	})
+	const responses = await Promise.all([report(), report()])
+	assert.deepEqual(responses.map(({ status }) => status), [201, 201])
+	const [first, replay] = await Promise.all(responses.map((response) => response.json()))
+	assert.deepEqual(first, replay)
+	assert.equal((await report(owner.token, 'a different report')).status, 409)
+	assert.notDeepEqual(await (await report(other.token)).json(), first)
+	assert.deepEqual(h.db.prepare('SELECT target_type, details FROM UserReports').all().map((row) => ({ ...row })),
+		Array(2).fill({ target_type: 'smol', details: 'repeated content' }))
+})
+
+test('play receipts recover before or after D1 commit, credit only the selected SMOL and share the take cooldown', async (t) => {
+	const h = setup(t)
+	const user = await h.signup()
+	h.smol('source', user.address, 'shared')
+	h.smol('other', user.address, 'shared')
+	h.db.prepare("UPDATE Smols SET Song_2 = 'alternate' WHERE Id = 'source'").run()
+	const play = (key: string, take = 'shared', smolId: string | null = 'source') => h.request(`/v1/ios/plays/${take}`, {
+		method: 'POST', token: user.token, headers: { 'X-Play-Id': key, ...(smolId ? { 'X-Smol-Id': smolId } : {}) },
+	})
+	assert.equal((await play('ambiguous', 'shared', null)).status, 409)
+	assert.equal((await play('wrong', 'alternate', 'other')).status, 404)
+	h.hooks.onStatement = (sql) => {
+		if (sql.includes('INSERT INTO PlayReceipts')) throw new Error('D1 stalled before the write')
+	}
+	assert.equal((await play('play')).status, 503)
+	h.hooks.onStatement = undefined
+	assert.equal((await (await play('play')).json() as { counted: boolean }).counted, true)
+	assert.equal((await (await play('alternate', 'alternate')).json() as { deduped: boolean }).deduped, true)
+	h.smol('loss', user.address, 'lost-reply')
+	const prepare = h.environment.SMOL_D1.prepare.bind(h.environment.SMOL_D1)
+	h.environment.SMOL_D1.prepare = (sql) => {
+		const statement = prepare(sql)
+		if (sql.includes('INSERT INTO PlayReceipts')) {
+			const bind = statement.bind.bind(statement)
+			statement.bind = (...args) => {
+				const bound = bind(...args)
+				const run = bound.run.bind(bound)
+				bound.run = async () => {
+					await run()
+					throw new Error('Lost the D1 response after commit')
+				}
+				return bound
+			}
+		}
+		return statement
+	}
+	assert.equal((await play('loss', 'lost-reply', 'loss')).status, 503)
+	h.environment.SMOL_D1.prepare = prepare
+	assert.equal((await (await play('loss', 'lost-reply', 'loss')).json() as { deduped: boolean }).deduped, true)
+	assert.deepEqual(h.db.prepare('SELECT Plays FROM Smols ORDER BY Id').all().map(({ Plays }) => Plays), [1, 0, 1])
+	h.db.prepare("INSERT INTO ContentModeration VALUES ('source', 'held', NULL, '')").run()
+	assert.equal((await play('held')).status, 404)
+})
+
+test('native projections and warm audio deny restricted verdicts and keyed detail retries count once', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	const other = await h.signup()
+	const edge = createMockEdgeCache()
+	t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true }))
+	const oldCaches = globalThis.caches
+	Reflect.set(globalThis, 'caches', { default: edge.cache })
+	t.after(() => Reflect.set(globalThis, 'caches', oldCaches))
+	h.smol('reviewed', owner.address, 'preview', 0)
+	h.smol('extra', owner.address)
+	await h.bucket.bucket.put('preview.mp3', 'preview bytes', { customMetadata: { smolId: 'reviewed' } })
+	assert.equal((await h.request('/song/preview.mp3')).status, 200)
+	h.kv.set('reviewed', JSON.stringify({ nsfw: { safe: false, unknown: true, categories: [] } }))
+	assert.equal((await h.request('/song/preview.mp3')).status, 404)
+	assert.equal((await h.request('/v1/ios/plays/preview', { token: owner.token, method: 'POST' })).status, 404)
+	const created = await h.request('/v1/ios/created', { token: owner.token })
+	assert.equal((await created.json() as { smols: Array<{ Id: string; playable: boolean }> }).smols.find(({ Id }) => Id === 'reviewed')?.playable, false)
+	const firstPage = await h.request('/v1/ios/created?limit=1', { token: owner.token })
+	const { pagination } = await firstPage.json() as { pagination: { nextCursor: string } }
+	const next = `/v1/ios/created?cursor=${encodeURIComponent(pagination.nextCursor)}`
+	assert.equal((await h.request(next, { token: owner.token })).status, 200)
+	assert.equal((await h.request(next, { token: other.token })).status, 400)
+	const headers = { 'Idempotency-Key': 'same-open' }
+	assert.equal((await h.request('/extra?no_view=1', { headers })).status, 200)
+	for (const response of await Promise.all([h.request('/extra', { headers }), h.request('/extra', { headers })])) {
+		assert.equal(response.status, 200)
+		assert.equal(response.headers.get('Cache-Control'), 'private, no-store')
+	}
+	assert.equal(h.db.prepare("SELECT Views FROM Smols WHERE Id = 'extra'").get()?.Views, 1)
 })

@@ -617,6 +617,7 @@ test('cold MP3 Range warms one full response without incrementing D1 Plays', asy
 	const r2 = createMockR2Bucket()
 	const edge = createMockEdgeCache()
 	env.SMOL_BUCKET = r2.bucket as unknown as R2Bucket
+	env.SMOL_KV = { get: async () => new Map() } as unknown as KVNamespace
 	Reflect.set(globalThis, 'caches', { default: edge.cache })
 	const bytes = Uint8Array.from({ length: 1024 }, (_, i) => i % 256)
 	await r2.bucket.put(`song-${TRACK}.mp3`, bytes, { customMetadata: { smolId: TRACK } })

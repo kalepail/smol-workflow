@@ -58,13 +58,14 @@ async function createMediaTestHarness(audioBytes = buildSampleBytes(1024)) {
 	let d1ReadCalls = 0
 	const env = {
 		SMOL_BUCKET: r2.bucket,
+		SMOL_KV: { get: async () => null },
 		SMOL_D1: {
 			prepare(sql: string) {
 				return {
 					bind(..._args: unknown[]) {
 						return {
 							run: async () => {
-								if (sql.includes('SET Plays = Plays + 1')) {
+								if (sql.includes('INSERT INTO PlayReceipts')) {
 									playIncrements += 1
 								}
 								return { success: true, meta: { changes: 1 } }

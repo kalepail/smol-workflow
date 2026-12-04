@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
 import { optionalAuth } from '../middleware/auth'
+import { catalogFilter, catalogViewer, isSmolPlaybackRestricted } from '../utils/moderation'
 
 const plays = new Hono<HonoEnv>()
 
@@ -84,7 +85,7 @@ async function readBoundedText(body: ReadableStream<Uint8Array> | null, maxBytes
 	return new TextDecoder().decode(combined)
 }
 
-async function extractOptionalPlayIdBounded(c: Context<HonoEnv>): Promise<string | undefined> {
+async function readPlayBeacon(c: Context<HonoEnv>) {
 	// Reject oversized declared Content-Length BEFORE reading any stream bytes or invoking any DO
 	const contentLengthRaw = c.req.header('content-length')?.trim()
 	if (contentLengthRaw !== undefined && contentLengthRaw !== '') {
@@ -98,35 +99,30 @@ async function extractOptionalPlayIdBounded(c: Context<HonoEnv>): Promise<string
 	const raw = await readBoundedText(c.req.raw.body, MAX_PLAY_BODY_BYTES)
 
 	const headerPlayId = c.req.header('x-play-id')?.trim()
-	if (headerPlayId && PLAY_ID_RE.test(headerPlayId)) {
-		return headerPlayId
-	}
-
+	let body: { playId?: unknown; play_id?: unknown; smolId?: unknown } | null = null
 	const contentType = (c.req.header('content-type') || '').toLowerCase()
-	if (!contentType.includes('application/json') || !raw.trim()) {
-		return undefined
+	if (contentType.includes('application/json') && raw.trim()) {
+		try {
+			body = JSON.parse(raw)
+		} catch {
+			// The legacy beacon accepts an optional body.
+		}
 	}
-
-	try {
-		const body = JSON.parse(raw) as { playId?: unknown; play_id?: unknown }
-		const candidate = typeof body?.playId === 'string'
-			? body.playId.trim()
-			: typeof body?.play_id === 'string'
-				? body.play_id.trim()
-				: ''
-		return candidate && PLAY_ID_RE.test(candidate) ? candidate : undefined
-	} catch {
-		return undefined
+	const candidate = headerPlayId && PLAY_ID_RE.test(headerPlayId) ? headerPlayId : body?.playId ?? body?.play_id
+	const playId = typeof candidate === 'string' && PLAY_ID_RE.test(candidate.trim()) ? candidate.trim() : undefined
+	const smolId = c.req.header('x-smol-id') ?? body?.smolId
+	if (smolId !== undefined && (typeof smolId !== 'string' || !MUSIC_ID_RE.test(smolId))) {
+		throw new HTTPException(400, { message: 'Invalid smolId' })
 	}
+	return { playId, smolId }
 }
 
 /**
  * Play-counting beacon (`POST /plays/:musicId`).
  *
  * Bounds optional request bodies to <= 1 KiB (413 on overflow) before any JSON parsing or DO RPC,
- * then atomically serializes per-caller deduplication (30s song cooldown + optional 300s `playId`)
- * and minute burst rate-limiting inside a fixed 64-shard SQLite Durable Object (`play-gate:00..63`)
- * BEFORE issuing the indexed D1 `UPDATE Smols SET Plays = Plays + 1`.
+ * resolves the selected SMOL and serializes its cooldown and rate limit at the play gate.
+ * D1 increments exactly once through the insert trigger on the gate's durable receipt.
  */
 export async function recordPlay(c: Context<HonoEnv, '/:musicId'>) {
 	const rawMusicId = c.req.param('musicId')?.trim() || ''
@@ -136,15 +132,29 @@ export async function recordPlay(c: Context<HonoEnv, '/:musicId'>) {
 		throw new HTTPException(400, { message: 'Invalid musicId' })
 	}
 
-	const playId = await extractOptionalPlayIdBounded(c)
+	const { playId, smolId: requestedSmol } = await readPlayBeacon(c)
 
 	if (!c.env.USER_QUOTA) {
 		throw new HTTPException(503, { message: 'Play beacon admission service unavailable' })
 	}
 
+	const db = c.env.SMOL_D1
+	const filter = catalogFilter('s', catalogViewer(c))
+	const { results: matches } = await db.prepare(`
+		SELECT s.Id FROM Smols s
+		WHERE (s.Song_1 = ?1 OR s.Song_2 = ?1) AND (?2 IS NULL OR s.Id = ?2) AND ${filter.sql}
+		LIMIT 2
+	`).bind(musicId, requestedSmol ?? null, ...filter.bindings).all<{ Id: string }>()
+	if (matches.length > 1) {
+		return c.json({ error: 'Specify the SMOL that was played', code: 'SMOL_ID_REQUIRED' }, 409, { 'Cache-Control': 'no-store' })
+	}
+	const smolId = matches[0]?.Id
+	const missing = () => c.json({ error: 'Song not found' }, 404, { 'Cache-Control': 'no-store' })
+	if (!smolId || await isSmolPlaybackRestricted(c.env, smolId)) return missing()
+
 	const callerHash = await sha256Hex(resolveCallerIdentity(c))
-	const songDedupeKey = await sha256Hex(`song:${callerHash}:${musicId}`)
-	const playIdDedupeKey = playId ? await sha256Hex(`play:${callerHash}:${musicId}:${playId}`) : undefined
+	const songDedupeKey = await sha256Hex(`song:${callerHash}:${smolId}`)
+	const playIdDedupeKey = playId ? await sha256Hex(`play:${callerHash}:${smolId}:${playId}`) : undefined
 	const cooldownSeconds = parsePositiveInt(c.env.PLAY_BEACON_COOLDOWN_SECONDS, DEFAULT_PLAY_COOLDOWN_SECONDS)
 	const rateLimitPerMinute = parsePositiveInt(
 		c.env.PLAY_BEACON_RATE_LIMIT_PER_MINUTE,
@@ -187,23 +197,24 @@ export async function recordPlay(c: Context<HonoEnv, '/:musicId'>) {
 		return res
 	}
 
-	const updateResult = await c.env.SMOL_D1.prepare(
-		'UPDATE Smols SET Plays = Plays + 1 WHERE Song_1 = ?1 OR Song_2 = ?1'
-	)
-		.bind(musicId)
-		.run()
-
-	const changes = Number(updateResult?.meta?.changes ?? 0)
-	if (changes === 0) {
-		await shardStub.releasePlayBeaconDedupe({ songDedupeKey, playIdDedupeKey }).catch(() => {})
-		const res = c.json({ error: 'Song not found' }, 404)
-		res.headers.set('Cache-Control', 'no-store')
-		return res
+	const { receiptId } = admission
+	let counted: boolean
+	try {
+		const write = await db.prepare(`
+			INSERT INTO PlayReceipts (id, smol_id, expires_at)
+			SELECT ?1, s.Id, ?2 FROM Smols s
+			WHERE s.Id = ?3 AND (s.Song_1 = ?4 OR s.Song_2 = ?4) AND ${filter.sql}
+			ON CONFLICT (id) DO NOTHING
+		`).bind(receiptId, Date.now() + (cooldownSeconds + PLAY_ID_DEDUPE_SECONDS + 3600) * 1000,
+			smolId, musicId, ...filter.bindings).run()
+		counted = write.meta.changes > 0
+		if (!counted && !await db.prepare('SELECT 1 FROM PlayReceipts WHERE id = ?').bind(receiptId).first()) return missing()
+	} catch {
+		throw new HTTPException(503, { message: 'Unable to count play right now' })
 	}
+	await shardStub.completePlayBeacon(receiptId).catch(() => {})
 
-	const res = c.json({ ok: true, counted: true, mode: 'beacon' }, 200)
-	res.headers.set('Cache-Control', 'no-store')
-	return res
+	return c.json({ ok: true, counted, ...(!counted ? { deduped: true } : {}), mode: 'beacon' }, 200, { 'Cache-Control': 'no-store' })
 }
 plays.post('/:musicId', optionalAuth, recordPlay)
 

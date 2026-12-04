@@ -7,8 +7,9 @@ import { privateNoStore, readJsonBody, runBackground } from '../utils/http'
 import { purgeCacheByTags } from '../utils/cache'
 import { artistSmolsCacheTag, playlistCacheTags } from '../utils/cache-tags'
 import { queueSearchDeletionById, queueSearchIndexingById } from '../utils/search'
-import { cleanDeletedSmol, getPlaylistTitlesForSmol, type DeletableSmol } from './smols'
+import { getPlaylistTitlesForSmol, type DeletableSmol } from './smols'
 import { verifyAccountDeletionProof } from './ios-auth'
+import { getAccountDeletion, runAccountDeletionCleanup } from '../utils/account-deletion'
 
 const safety = new Hono<HonoEnv>()
 export const moderationAdmin = new Hono<HonoEnv>()
@@ -29,19 +30,38 @@ function identifier(value: unknown, label: string) {
 
 safety.post('/reports', requireNativeAuth, async (c) => {
 	const body = await readJsonBody(c)
-	const targetType = body.targetType
+	const targetType = body.targetType === 'song' ? 'smol' : body.targetType
 	if (targetType !== 'smol' && targetType !== 'mixtape' && targetType !== 'user') {
 		throw new HTTPException(400, { message: 'Invalid targetType' })
 	}
 	const targetId = identifier(body.targetId, 'targetId')
 	const reason = field(body.reason, 'reason', 128)
-	const details = field(body.details, 'details', 2000, true)
+	const details = field(body.details ?? body.detail, 'details', 2000, true)
+	const key = c.req.header('Idempotency-Key') ?? null
+	if (key !== null && !/^[A-Za-z0-9_.:-]{1,128}$/.test(key)) {
+		throw new HTTPException(400, { message: 'Invalid Idempotency-Key' })
+	}
 	const id = crypto.randomUUID()
-	await c.env.SMOL_D1.prepare(`
-		INSERT INTO UserReports (id, reporter_address, target_type, target_id, reason, details, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
-	`).bind(id, nativeSession(c).address, targetType, targetId, reason, details, new Date().toISOString()).run()
-	return c.json({ id, status: 'open' }, 201)
+	const address = nativeSession(c).address
+	const db = c.env.SMOL_D1
+	const insert = db.prepare(`
+		INSERT INTO UserReports (id, reporter_address, target_type, target_id, reason, details, created_at, request_key)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (reporter_address, request_key) DO NOTHING
+	`).bind(id, address, targetType, targetId, reason, details, new Date().toISOString(), key)
+	if (key === null) {
+		await insert.run()
+		return c.json({ id, status: 'open' }, 201)
+	}
+	const [, existing] = await db.batch<{ id: string; target_type: string; target_id: string; reason: string; details: string | null }>([
+		insert,
+		db.prepare('SELECT id, target_type, target_id, reason, details FROM UserReports WHERE reporter_address = ? AND request_key = ?')
+			.bind(address, key),
+	])
+	const report = existing.results[0]
+	if (report.target_type !== targetType || report.target_id !== targetId || report.reason !== reason || report.details !== details) {
+		return c.json({ error: 'Idempotency-Key already used for a different report', code: 'IDEMPOTENCY_CONFLICT' }, 409)
+	}
+	return c.json({ id: report.id, status: 'open' }, 201)
 })
 
 safety.get('/blocks', requireNativeAuth, async (c) => {
@@ -146,69 +166,70 @@ moderationAdmin.post('/moderate', privateNoStore, requireAdmin, async (c) => {
 	return c.json({ targetId: id, status, cachePurged })
 })
 
+safety.get('/account/deletions/:id', async (c) => {
+	const receipt = await getAccountDeletion(c.env.SMOL_D1, c.req.param('id'))
+	if (!receipt) return c.json({ error: 'Deletion receipt not found' }, 404)
+	return c.json(receipt)
+})
+
 safety.delete('/account', requireNativeAuth, async (c) => {
 	const body = await readJsonBody(c)
-	if (body.response !== undefined || body.challengeId !== undefined) await verifyAccountDeletionProof(c, body)
-	else if (body.confirm !== true) throw new HTTPException(400, { message: 'Account deletion requires confirmation' })
-
+	const proof = await verifyAccountDeletionProof(c, body)
 	const db = c.env.SMOL_D1
-	const { address } = nativeSession(c)
+	const { address, sid } = nativeSession(c)
 	const now = new Date().toISOString()
 	const receiptId = crypto.randomUUID()
 	// Preserve the same in-flight mint guard as the existing song deletion route.
 	const unminted = `SELECT s.Id FROM Smols s WHERE s.Address = ?1 AND s.Mint_Token IS NULL AND s.Mint_Amm IS NULL
 		AND NOT EXISTS (SELECT 1 FROM MintBatchStatus WHERE Phase IN ('existing', 'queued', 'submitting', 'submitted', 'confirmed')
 			AND instr(Ids, '"' || substr(s.Id, 1, 12)) > 0)`
-	const owned = (sql: string) => db.prepare(sql).bind(address)
-	const [, , , removedPlaylists, , removedMixtapes, , , , , , removedPending, removedSmols] = await db.batch([
-		db.prepare(`INSERT INTO AccountStatus (address, status, reason, updated_at) VALUES (?1, 'deleted', ?2, ?3)
+	const admitted = "EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status = 'deleted' AND reason = ?2)"
+	const guarded = (sql: string) => db.prepare(`${sql} AND ${admitted}`).bind(address, receiptId)
+	const enqueue = (kind: string, query: string) => db.prepare(`
+		INSERT INTO AccountDeletionCleanup (receipt_id, kind, target_id, data, next_attempt_at)
+		SELECT ?2, '${kind}', job.target_id, job.data, ?3 FROM (${query}) job WHERE ${admitted}
+	`).bind(address, receiptId, now)
+	const [, deletion] = await db.batch([
+		proof.claim(receiptId),
+		db.prepare(`INSERT INTO AccountStatus (address, status, reason, updated_at)
+			SELECT ?1, 'deleted', ?2, ?3 WHERE EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ?4 AND consumption_id = ?2)
+			AND EXISTS (SELECT 1 FROM NativeSessions WHERE sid = ?5 AND address = ?1 AND revoked_at IS NULL AND expires_at > ?3)
 			ON CONFLICT (address) DO UPDATE SET status = 'deleted', reason = excluded.reason, updated_at = excluded.updated_at
-			WHERE AccountStatus.status <> 'deleted'`).bind(address, receiptId, now),
-		db.prepare('UPDATE NativeSessions SET revoked_at = ? WHERE address = ? AND revoked_at IS NULL').bind(now, address),
-		owned(`DELETE FROM Likes WHERE Address = ?1 OR Id IN (${unminted})`),
-		owned(`DELETE FROM Playlists WHERE Id IN (${unminted}) RETURNING Title`),
-		owned('DELETE FROM MixtapeRetryClaim WHERE Mixtape_Id IN (SELECT Id FROM Mixtapes WHERE Address = ?1)'),
-		owned('DELETE FROM Mixtapes WHERE Address = ?1 RETURNING Id'),
-		owned('DELETE FROM DevicePushTokens WHERE address = ?1'),
-		owned('DELETE FROM BlockedUsers WHERE blocker_address = ?1 OR blocked_address = ?1'),
-		owned('DELETE FROM GenerationReceipts WHERE owner = ?1'),
-		owned("UPDATE Users SET Username = 'Deleted account' WHERE Address = ?1"),
+			WHERE AccountStatus.status = 'active'`).bind(address, receiptId, now, body.challengeId, sid),
+		db.prepare(`INSERT INTO AccountDeletionReceipts (id, deleted_at) SELECT ?2, ?3 WHERE ${admitted}`)
+			.bind(address, receiptId, now),
+		enqueue('smol', `SELECT s.Id AS target_id, json_object('address', ?1, 'song1', s.Song_1, 'song2', s.Song_2,
+			'playlists', (SELECT json_group_array(Title) FROM Playlists WHERE Id = s.Id)) AS data
+			FROM Smols s WHERE s.Id IN (${unminted})`),
+		enqueue('pending', "SELECT id AS target_id, json_object('address', ?1) AS data FROM PendingSmols WHERE address = ?1"),
+		enqueue('mixtape', "SELECT Id AS target_id, '{}' AS data FROM Mixtapes WHERE Address = ?1"),
+		enqueue('catalog', "SELECT ?1 AS target_id, '{}' AS data"),
+		db.prepare(`UPDATE NativeSessions SET revoked_at = ?3 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
+			.bind(address, receiptId, now),
+		guarded(`DELETE FROM Likes WHERE (Address = ?1 OR Id IN (${unminted}))`),
+		guarded(`DELETE FROM Playlists WHERE Id IN (${unminted})`),
+		guarded('DELETE FROM MixtapeRetryClaim WHERE Mixtape_Id IN (SELECT Id FROM Mixtapes WHERE Address = ?1)'),
+		guarded('DELETE FROM Mixtapes WHERE Address = ?1'),
+		guarded('DELETE FROM DevicePushTokens WHERE address = ?1'),
+		guarded('DELETE FROM BlockedUsers WHERE (blocker_address = ?1 OR blocked_address = ?1)'),
+		guarded('DELETE FROM GenerationReceipts WHERE owner = ?1'),
+		guarded("UPDATE Users SET Username = 'Deleted account' WHERE Address = ?1"),
 		// Media tombstones cover old share URLs and warm edge cache entries during asset cleanup.
 		db.prepare(`INSERT INTO ContentModeration (target_id, status, reason, updated_at)
-			SELECT Id, 'removed', 'account_deleted', ?2 FROM (
+			SELECT Id, 'removed', 'account_deleted', ?3 FROM (
 				${unminted} UNION SELECT id FROM PendingSmols WHERE address = ?1
 				UNION SELECT 'audio:' || Song_1 FROM Smols WHERE Id IN (${unminted})
 				UNION SELECT 'audio:' || Song_2 FROM Smols WHERE Id IN (${unminted}) AND Song_2 IS NOT NULL
-			) WHERE true ON CONFLICT (target_id) DO UPDATE SET status = 'removed', reason = 'account_deleted', updated_at = excluded.updated_at`)
-			.bind(address, now),
-		owned('DELETE FROM PendingSmols WHERE address = ?1 RETURNING id'),
-		owned(`DELETE FROM Smols WHERE Id IN (${unminted}) RETURNING Id, Address, Public, Song_1, Song_2, Mint_Token, Mint_Amm`),
-		db.prepare('UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1'),
+			) WHERE ${admitted} AND Id IS NOT NULL
+			ON CONFLICT (target_id) DO UPDATE SET status = 'removed', reason = 'account_deleted', updated_at = excluded.updated_at`)
+			.bind(address, receiptId, now),
+		guarded('DELETE FROM PendingSmols WHERE address = ?1'),
+		guarded(`DELETE FROM Smols WHERE Id IN (${unminted})`),
+		guarded('UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1'),
 	])
-	const deleted = removedSmols.results as unknown as DeletableSmol[]
-	const pending = (removedPending.results as { id: string }[]).map(({ id }) => id)
-	const mixtapeTags = (removedMixtapes.results as { Id: string }[]).map(({ Id }) => `mixtape:${Id}`)
-	const titles = (removedPlaylists.results as { Title: string }[]).map(({ Title }) => Title)
-	const receipt = await db.prepare('SELECT reason, updated_at FROM AccountStatus WHERE address = ?')
-		.bind(address).first<{ reason: string; updated_at: string }>()
-	runBackground(c, (async () => {
-		const pendingResults = await Promise.allSettled(pending.map(async (id) => {
-			try {
-				await (await c.env.WORKFLOW.get(id)).terminate()
-			} finally {
-				await cleanDeletedSmol(c.env, {
-					Id: id, Address: address, Public: 0, Song_1: null, Song_2: null, Mint_Token: null, Mint_Amm: null,
-				})
-			}
-		}))
-		for (const outcome of pendingResults) {
-			if (outcome.status === 'rejected') console.warn('Could not terminate a deleted account generation')
-		}
-		const smolTags = await Promise.all(deleted.map((row) => cleanDeletedSmol(c.env, row)))
-		await purgeCacheByTags(['public-smols', 'mixtapes', artistSmolsCacheTag(address), ...mixtapeTags,
-			...pending.map((id) => `smol:${id}:media`), ...smolTags.flat(), ...await playlistCacheTags(titles)])
-	})())
-	return c.json({ receiptId: receipt?.reason ?? receiptId, status: 'deleted', deletedAt: receipt?.updated_at ?? now })
+	if (!deletion.meta.changes) return c.json({ error: 'Invalid proof or account unavailable' }, 400)
+	runBackground(c, runAccountDeletionCleanup(c.env, receiptId))
+	return c.json({ receiptId, status: 'deleting', deletedAt: now }, 202)
 })
 
 export default safety

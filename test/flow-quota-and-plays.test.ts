@@ -64,6 +64,7 @@ function buildQuotaFlowHarness(options: {
 	const quotaNs = createMockUserQuotaNamespace(appModule.UserQuotaDO)
 	const kv = new Map<string, string>()
 	const smolsTable = new Map<string, Record<string, unknown>>()
+	const playReceipts = new Set<string>()
 	const createdWorkflows: Array<{ id: string; params: WorkflowParams }> = []
 	const workflowStatuses = new Map<string, string>()
 	let playIncrements = 0
@@ -76,17 +77,16 @@ function buildQuotaFlowHarness(options: {
 				bind(...args: unknown[]) {
 					const run = async () => {
 						d1TotalCalls += 1
-						if (sql.includes('SET Plays = Plays + 1')) {
-							const musicId = String(args[0])
-							let changes = 0
-							for (const row of smolsTable.values()) {
-								if (row.Song_1 === musicId || row.Song_2 === musicId) {
-									row.Plays = Number(row.Plays ?? 0) + 1
-									changes += 1
-								}
+						if (sql.includes('INSERT INTO PlayReceipts')) {
+							const [receiptId, , smolId, musicId] = args as string[]
+							const row = smolsTable.get(smolId)
+							if (!row || (row.Song_1 !== musicId && row.Song_2 !== musicId) || playReceipts.has(receiptId)) {
+								return { success: true, meta: { changes: 0 } }
 							}
-							playIncrements += changes
-							return { success: true, meta: { changes } }
+							playReceipts.add(receiptId)
+							row.Plays = Number(row.Plays ?? 0) + 1
+							playIncrements += 1
+							return { success: true, meta: { changes: 1 } }
 						}
 						if (sql.includes('INSERT INTO Smols')) {
 							const id = String(args[0])
@@ -101,6 +101,7 @@ function buildQuotaFlowHarness(options: {
 						run,
 						first: async () => {
 							d1TotalCalls += 1
+							if (sql.includes('FROM PlayReceipts')) return playReceipts.has(String(args[0])) ? { found: 1 } : null
 							if (/FROM\s+Smols\s+WHERE\s+Id\s*=\s*\?1/i.test(sql)) {
 								return smolsTable.get(String(args[0])) ?? null
 							}
@@ -108,6 +109,12 @@ function buildQuotaFlowHarness(options: {
 						},
 						all: async () => {
 							d1TotalCalls += 1
+							if (sql.includes('SELECT s.Id FROM Smols s') && sql.includes('s.Song_1 = ?1')) {
+								const [musicId, smolId] = args
+								return { results: [...smolsTable.values()]
+									.filter((row) => (!smolId || row.Id === smolId) && (row.Song_1 === musicId || row.Song_2 === musicId))
+									.map(({ Id }) => ({ Id })).slice(0, 2) }
+							}
 							return { results: [] }
 						},
 					}
@@ -927,7 +934,7 @@ test('Plays: audio GETs only read moderation; beacon validates, dedupes, and rat
 
 		const d1BeforeDup = harness.getD1TotalCalls()
 		assert.deepEqual(await (await beacon(harness, 'track-bcn-1', '198.51.100.10')).json(), { ok: true, counted: false, deduped: true, mode: 'beacon' })
-		assert.equal(harness.getD1TotalCalls(), d1BeforeDup)
+		assert.equal(harness.getD1TotalCalls(), d1BeforeDup + 1, 'deduped beacons only resolve the target')
 
 		const tokenA = await createAuthToken(USER_A, TEST_SECRET)
 		const playAuth = await harness.send('/plays/track-bcn-1', {
@@ -938,13 +945,13 @@ test('Plays: audio GETs only read moderation; beacon validates, dedupes, and rat
 		assert.deepEqual(await playAuth.json(), { ok: true, counted: true, mode: 'beacon' })
 		assert.equal(harness.smolsTable.get('smol-b1')?.Plays, 2)
 
-		// 2 plays/min per caller: the third distinct song is rate-limited without touching D1.
+		// 2 plays/min per caller: the third song is resolved but cannot write a receipt.
 		assert.equal((await beacon(harness, 'track-bcn-2', '198.51.100.10')).status, 200)
 		const d1BeforeLimit = harness.getD1TotalCalls()
 		const limited = await beacon(harness, 'track-bcn-3', '198.51.100.10')
 		assert.equal(limited.status, 429)
 		assert.ok(limited.headers.get('Retry-After'))
-		assert.equal(harness.getD1TotalCalls(), d1BeforeLimit)
+		assert.equal(harness.getD1TotalCalls(), d1BeforeLimit + 1)
 	}
 })
 
@@ -1132,7 +1139,7 @@ test('UserQuotaDO upgrades a persisted v2 schema in place: admitted/generation b
 	const migratedDo = new appModule.UserQuotaDO(ctx, {} as Env)
 
 	const versionRow = db.prepare(`SELECT MAX(id) AS v FROM _sql_schema_migrations`).get() as { v: number }
-	assert.equal(versionRow.v, 8, 'Internal schema version must advance from 2 to 8')
+	assert.equal(versionRow.v, 9, 'Internal schema version must advance from 2 to 9')
 	assert.ok(db.prepare(`SELECT name FROM sqlite_master WHERE name = 'quota_overrides'`).get(), 'v8 adds the quota override table')
 	assert.ok(db.prepare(`SELECT name FROM sqlite_master WHERE name = 'mint_prefix_locks'`).get(), 'v7 adds the mint prefix lock table')
 

@@ -68,7 +68,7 @@ export async function prepareAuthChallenge(
 	const row = await db.prepare('SELECT * FROM AuthChallenges WHERE challenge = ?')
 		.bind(challenge).first<ChallengeRow>()
 	if (!row && !issued && options.allowLegacy && options.challengeId === undefined) {
-		return { challenge, bound: false, consume: async () => {} }
+		return { challenge, bound: false as const, consume: async () => {} }
 	}
 	if (!row
 		|| (options.challengeId !== undefined && row.id !== options.challengeId)
@@ -82,15 +82,18 @@ export async function prepareAuthChallenge(
 
 	return {
 		challenge,
-		bound: true,
-		async consume() {
+		bound: true as const,
+		claim(consumptionId: string | null = null) {
 			const now = new Date().toISOString()
-			const result = await db.prepare(`
-				UPDATE AuthChallenges SET consumed_at = ?
+			return db.prepare(`
+				UPDATE AuthChallenges SET consumed_at = ?, consumption_id = ?
 				WHERE challenge = ? AND purpose = ? AND channel = ? AND rp_id = ?
 					AND subject IS ? AND operation IS ? AND consumed_at IS NULL AND expires_at > ?
-			`).bind(now, challenge, binding.purpose, binding.channel, AUTH_RP_ID,
-				row.subject, row.operation, now).run()
+			`).bind(now, consumptionId, challenge, binding.purpose, binding.channel, AUTH_RP_ID,
+				row.subject, row.operation, now)
+		},
+		async consume() {
+			const result = await this.claim().run()
 			if (result.meta.changes !== 1) invalidChallenge()
 		},
 	}

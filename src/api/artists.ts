@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import type { HonoEnv } from '../types'
-import { parsePaginationParams, buildCursorWhereClause, paginate } from '../utils/pagination'
+import { catalogPagination, buildCursorWhereClause, paginate } from '../utils/pagination'
 import { artistSmolsCacheTag } from '../utils/cache-tags'
 import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { publicCache } from '../utils/public-cache'
@@ -26,9 +26,9 @@ interface ArtistSmol {
 }
 
 export async function getArtistSmols(c: Context<HonoEnv, '/:address/smols'>) {
-	const { env, req } = c
+	const { env } = c
 	const artistAddress = c.req.param('address')
-	const { limit, cursor } = parsePaginationParams(new URL(req.url))
+	const { limit, cursor, scope } = catalogPagination(c)
 	const filter = catalogFilter('s', catalogViewer(c))
 	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `s."Address" = ? AND s.Public = 1 AND ${filter.sql}`, 's.')
 
@@ -45,7 +45,7 @@ export async function getArtistSmols(c: Context<HonoEnv, '/:address/smols'>) {
 			.bind(artistAddress)
 			.first<Artist>(),
 	])
-	const { items, pagination } = paginate(results ?? [], limit)
+	const { items, pagination } = paginate(results ?? [], limit, scope)
 	const artist = items.length > 0 ? artistRow : null
 
 	const response = c.json({

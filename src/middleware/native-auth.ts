@@ -12,17 +12,25 @@ export function nativeSigningKey(env: Env) {
 	if (secret && secret !== env.SECRET?.trim() && secret !== env.ADMIN_SECRET?.trim()) return secret
 }
 
+export function nativeAuthUnavailable(c: Context<HonoEnv>) {
+	return c.json({ error: 'Native sign-in unavailable', code: 'NATIVE_AUTH_UNAVAILABLE' }, 503)
+}
+
+export async function verifyNativeToken(token: string, secret: string) {
+	const claims = await verify(token, secret, 'HS256').catch(() => null)
+	if (!claims || claims.aud !== NATIVE_AUDIENCE || claims.iss !== NATIVE_ISSUER
+		|| typeof claims.sid !== 'string' || typeof claims.sub !== 'string' || typeof claims.exp !== 'number') return null
+	return { sid: claims.sid, sub: claims.sub, exp: claims.exp }
+}
+
 export async function requireNativeAuth(c: Context<HonoEnv>, next: Next) {
 	const unauthorized = () => c.json({ error: 'Invalid or missing native session' }, 401)
 	const token = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization')?.trim() ?? '')?.[1]
 	const secret = nativeSigningKey(c.env)
-	if (!token || !secret) return unauthorized()
-
-	const claims = await verify(token, secret, 'HS256').catch(() => null)
-	if (!claims || claims.aud !== NATIVE_AUDIENCE || claims.iss !== NATIVE_ISSUER
-		|| typeof claims.sid !== 'string' || typeof claims.sub !== 'string' || typeof claims.exp !== 'number') {
-		return unauthorized()
-	}
+	if (!token) return unauthorized()
+	if (!secret) return nativeAuthUnavailable(c)
+	const claims = await verifyNativeToken(token, secret)
+	if (!claims) return unauthorized()
 
 	const session = await c.env.SMOL_D1.prepare(`
 		SELECT ns.sid, ns.address, ns.key_id AS keyId, ns.username, ns.expires_at AS expiresAt

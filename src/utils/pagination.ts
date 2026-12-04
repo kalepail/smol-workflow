@@ -3,6 +3,10 @@
  * Uses Created_At timestamp + Id for stable, unique ordering
  */
 
+import type { Context } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import type { HonoEnv } from '../types'
+
 export interface PaginationParams {
 	limit: number
 	cursor?: string
@@ -11,6 +15,7 @@ export interface PaginationParams {
 export interface CursorData {
 	createdAt: string
 	id: string
+	scope?: string
 }
 
 export interface PaginationResponse {
@@ -42,8 +47,23 @@ export function parsePaginationParams(url: URL): PaginationParams {
 /**
  * Encode cursor data to base64 string
  */
-export function encodeCursor(createdAt: string, id: string): string {
-	const data: CursorData = { createdAt, id }
+export function catalogPagination(c: Context<HonoEnv>) {
+	const url = new URL(c.req.url)
+	const { limit, cursor } = parsePaginationParams(url)
+	const native = c.get('native')
+	const path = url.pathname === '/v1/ios/smols' ? '/' : url.pathname
+	const view = JSON.stringify([path, encodeURIComponent(url.searchParams.get('q')?.trim() ?? ''), c.get('nativeSession')?.address ?? null])
+	const scope = native ? view : undefined
+	const cursorScope = cursor && decodeCursor(cursor)?.scope
+	// The guest feed can fall back to the equivalent web feed during a native API outage.
+	if (cursorScope && cursorScope !== (path === '/' ? view : scope)) {
+		throw new HTTPException(400, { message: 'Cursor belongs to a different catalog view' })
+	}
+	return { limit, cursor, scope }
+}
+
+export function encodeCursor(createdAt: string, id: string, scope?: string): string {
+	const data: CursorData = { createdAt, id, scope }
 	return btoa(JSON.stringify(data))
 }
 
@@ -70,14 +90,15 @@ export function decodeCursor(cursor: string): CursorData | null {
  */
 export function paginate<T extends { Created_At: string; Id: string }>(
 	rows: T[],
-	limit: number
+	limit: number,
+	scope?: string,
 ): { items: T[]; pagination: PaginationResponse } {
 	const items = rows.slice(0, limit)
 	const last = items[items.length - 1]
 	const hasMore = rows.length > limit && last !== undefined
 	return {
 		items,
-		pagination: { nextCursor: hasMore ? encodeCursor(last.Created_At, last.Id) : null, hasMore },
+		pagination: { nextCursor: hasMore ? encodeCursor(last.Created_At, last.Id, scope) : null, hasMore },
 	}
 }
 

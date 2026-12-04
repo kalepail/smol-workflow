@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono'
 import type { HonoEnv } from '../types'
-import { parsePaginationParams, buildCursorWhereClause, paginate } from '../utils/pagination'
+import { catalogPagination, buildCursorWhereClause, paginate } from '../utils/pagination'
 import { playlistCacheTag } from '../utils/cache-tags'
 import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { publicCache } from '../utils/public-cache'
@@ -26,9 +26,9 @@ interface Smol {
 }
 
 export async function getPlaylist(c: Context<HonoEnv, '/:title'>) {
-	const { env, req } = c
+	const { env } = c
 	const playlistTitle = c.req.param('title')
-	const { limit, cursor } = parsePaginationParams(new URL(req.url))
+	const { limit, cursor, scope } = catalogPagination(c)
 
 	const filter = catalogFilter('s', catalogViewer(c))
 	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `p.Title = ? AND +s.Public = 1 AND ${filter.sql}`, 's.')
@@ -39,7 +39,7 @@ export async function getPlaylist(c: Context<HonoEnv, '/:title'>) {
 		ORDER BY s.Created_At DESC, s.Id DESC
 		LIMIT ?
 	`).bind(playlistTitle, ...filter.bindings, ...cursorBindings, limit + 1).all<Smol>()
-	const { items: smolsFromDb, pagination } = paginate(results, limit)
+	const { items: smolsFromDb, pagination } = paginate(results, limit, scope)
 
 	const addresses = [...new Set(smolsFromDb.map((smol) => smol.Address))].filter(Boolean)
 	const userReads: Promise<D1Result<User>>[] = []

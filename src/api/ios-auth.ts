@@ -1,5 +1,5 @@
 import {
-	verifyAuthenticationResponse, verifyRegistrationResponse,
+	verifyRegistrationResponse,
 	type AuthenticationResponseJSON, type RegistrationResponseJSON,
 } from '@simplewebauthn/server'
 import { Hono } from 'hono'
@@ -9,9 +9,10 @@ import type { HonoEnv } from '../types'
 import { assertContractUndeployed, derivePasskeyKitContractId, normalizeBase64UrlId, verifyAuthentication } from '../passkey'
 import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
 import { readJsonBody } from '../utils/http'
+import { verifyStoredPasskey } from '../utils/stored-passkey'
 import {
 	NATIVE_AUDIENCE, NATIVE_ISSUER, NATIVE_SESSION_SECONDS,
-	nativeSession, nativeSigningKey, requireNativeAuth,
+	nativeAuthUnavailable, nativeSession, nativeSigningKey, requireNativeAuth, verifyNativeToken,
 } from '../middleware/native-auth'
 
 const iosAuth = new Hono<HonoEnv>()
@@ -39,6 +40,7 @@ async function verifyNativeAssertion(
 	env: Env, user: User, keyId: string, rawResponse: unknown, challenge: string,
 ) {
 	const response = rawResponse as AuthenticationResponseJSON
+	if (response?.id !== keyId || response.rawId !== keyId) invalidProof()
 	if (!user.publicKey) {
 		// Historical web accounts have no local key. The original credential controls its derived wallet.
 		for (const protocol of ['passkey-kit', 'smart-account-kit'] as const) {
@@ -52,13 +54,7 @@ async function verifyNativeAssertion(
 		}
 		return invalidProof()
 	}
-	const result = await checked(() => verifyAuthenticationResponse({
-		response, expectedChallenge: challenge, expectedOrigin: [AUTH_ORIGIN], expectedRPID: AUTH_RP_ID,
-		requireUserVerification: true,
-		// Synced passkeys typically use a zero counter. The single-use server challenge prevents replay.
-		credential: { id: keyId, publicKey: Buffer.from(user.publicKey!, 'base64url'), counter: 0 },
-	}))
-	if (!result.verified) invalidProof()
+	await verifyStoredPasskey(keyId, user.publicKey, response, challenge)
 }
 
 iosAuth.post('/auth/challenge', async (c, next) => {
@@ -77,7 +73,7 @@ iosAuth.post('/auth/challenge', async (c, next) => {
 iosAuth.post('/auth/exchange', async (c) => {
 	const { env } = c
 	const secret = nativeSigningKey(env)
-	if (!secret) return c.json({ error: 'Native sign-in unavailable' }, 503)
+	if (!secret) return nativeAuthUnavailable(c)
 
 	const { type, challengeId, response, username } = await readJsonBody(c)
 	if ((type !== 'signin' && type !== 'signup') || typeof challengeId !== 'string' || !challengeId) {
@@ -89,12 +85,16 @@ iosAuth.post('/auth/exchange', async (c) => {
 
 	const candidate = derivePasskeyKitContractId(keyId)
 	const proof = await prepareAuthChallenge(env.SMOL_D1, response, { purpose: type, channel: 'native' }, { challengeId })
+	if (!proof.bound) invalidProof()
 	const findByAddress = () => env.SMOL_D1.prepare(`${selectUser} WHERE u.Address = ?`).bind(candidate).first<User>()
+	const conflict = () => c.json({ error: 'Account already exists', code: 'ACCOUNT_EXISTS' }, 409)
 
 	let user: User
 	if (type === 'signup') {
 		const name = typeof username === 'string' ? username.trim() : ''
-		if (!name || name.length > 80) throw new HTTPException(400, { message: 'Invalid username' })
+		if (!/^[A-Za-z0-9_.-]{3,32}$/.test(name)) {
+			return c.json({ error: 'Invalid username', code: 'INVALID_USERNAME' }, 400)
+		}
 		const verification = await checked(() => verifyRegistrationResponse({
 			response: response as RegistrationResponseJSON, expectedChallenge: proof.challenge,
 			expectedOrigin: [AUTH_ORIGIN], expectedRPID: AUTH_RP_ID,
@@ -102,8 +102,7 @@ iosAuth.post('/auth/exchange', async (c) => {
 		}))
 		const credential = verification.registrationInfo?.credential
 		if (!verification.verified || !credential || credential.id !== keyId) return invalidProof()
-		await proof.consume()
-		if (await findByAddress()) return c.json({ error: 'Account already exists' }, 409)
+		if (await findByAddress()) return conflict()
 		await assertContractUndeployed(candidate, env.KALE_WORKER)
 		user = { address: candidate, keyId, username: name, publicKey: Buffer.from(credential.publicKey).toString('base64url'), status: 'active' }
 	} else {
@@ -116,7 +115,6 @@ iosAuth.post('/auth/exchange', async (c) => {
 			return c.json({ error: 'Account unavailable', code: found.status === 'deleted' ? 'REENROLLMENT_REQUIRED' : 'ACCOUNT_UNAVAILABLE' }, 403)
 		}
 		await verifyNativeAssertion(env, found, keyId, response, proof.challenge)
-		await proof.consume()
 		user = found
 	}
 
@@ -126,37 +124,56 @@ iosAuth.post('/auth/exchange', async (c) => {
 	const expiresAt = new Date(exp * 1000).toISOString()
 	const token = await sign({ aud: NATIVE_AUDIENCE, iss: NATIVE_ISSUER, sub: user.address, sid, iat: now, exp }, secret)
 	const db = env.SMOL_D1
+	const consumed = 'EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ? AND consumption_id = ?)'
 	const session = db.prepare(`
 		INSERT INTO NativeSessions (sid, address, key_id, username, created_at, expires_at)
-		SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+		SELECT ?, ?, ?, ?, ?, ? WHERE ${consumed} AND EXISTS (SELECT 1 FROM Users WHERE Address = ?) AND NOT EXISTS (
 			SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active'
 		)
-	`).bind(sid, user.address, keyId, user.username, new Date(now * 1000).toISOString(), expiresAt, user.address)
-	const results = type === 'signup'
-		? await db.batch([
+	`).bind(sid, user.address, keyId, user.username, new Date(now * 1000).toISOString(), expiresAt,
+		challengeId, sid, user.address, user.address)
+	const results = await db.batch([
+		proof.claim(sid),
+		...(type === 'signup' ? [
 			db.prepare(`INSERT INTO Users (Address, Username, Key_Id, Passkey_Public_Key)
-				SELECT ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active')`)
-				.bind(user.address, user.username, keyId, user.publicKey, user.address),
-			session,
-		]).catch((error: unknown) => {
-			if (/UNIQUE constraint failed/.test(String(error))) return null
-			throw error
-		})
-		: [await session.run()]
+				SELECT ?, ?, ?, ? WHERE ${consumed}
+					AND NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active')`)
+				.bind(user.address, user.username, keyId, user.publicKey, challengeId, sid, user.address),
+		] : []),
+		session,
+	]).catch((error: unknown) => {
+		if (type === 'signup' && /UNIQUE constraint failed/.test(String(error))) return null
+		throw error
+	})
 
-	if (!results) return c.json({ error: 'Account already exists' }, 409)
+	if (!results) return conflict()
+	if (results[0].meta.changes !== 1) invalidProof()
 	if (results.at(-1)?.meta.changes !== 1) return c.json({ error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' }, 403)
 	return c.json({ token, expiresAt, user: { address: user.address, keyId, username: user.username } })
 })
 
-iosAuth.post('/auth/logout', requireNativeAuth, async (c) => {
-	const { sid, address } = nativeSession(c)
-	const db = c.env.SMOL_D1
+async function revokeNativeSession(db: D1Database, sid: string, address: string) {
 	await db.batch([
-		db.prepare('UPDATE NativeSessions SET revoked_at = ? WHERE sid = ? AND revoked_at IS NULL')
-			.bind(new Date().toISOString(), sid),
+		db.prepare('UPDATE NativeSessions SET revoked_at = ? WHERE sid = ? AND address = ? AND revoked_at IS NULL')
+			.bind(new Date().toISOString(), sid, address),
 		db.prepare('DELETE FROM DevicePushTokens WHERE address = ? AND session_id = ?').bind(address, sid),
 	])
+}
+
+iosAuth.post('/auth/logout', requireNativeAuth, async (c) => {
+	const { sid, address } = nativeSession(c)
+	await revokeNativeSession(c.env.SMOL_D1, sid, address)
+	return c.body(null, 204)
+})
+
+// Offline sign-out retries carry the old opaque token itself, scoped exclusively to revocation.
+iosAuth.post('/auth/revoke', async (c) => {
+	const { ticket } = await readJsonBody(c)
+	const secret = nativeSigningKey(c.env)
+	if (!secret) return nativeAuthUnavailable(c)
+	const claims = typeof ticket === 'string' && ticket.length <= 4096 ? await verifyNativeToken(ticket, secret) : null
+	if (!claims) return c.json({ error: 'Invalid or expired native revocation ticket' }, 401)
+	await revokeNativeSession(c.env.SMOL_D1, claims.sid, claims.sub)
 	return c.body(null, 204)
 })
 
@@ -173,9 +190,9 @@ export async function verifyAccountDeletionProof(c: Parameters<typeof nativeSess
 		purpose: 'delete-account', channel: 'native', subject: address, operation: 'delete-account',
 	}, { challengeId, requireSubject: true })
 	const user = await c.env.SMOL_D1.prepare(`${selectUser} WHERE u.Address = ?`).bind(address).first<User>()
-	if (!user) invalidProof()
+	if (!proof.bound || !user || (user.keyId !== null && user.keyId !== keyId)) invalidProof()
 	await verifyNativeAssertion(c.env, user, keyId, response, proof.challenge)
-	await proof.consume()
+	return proof
 }
 
 export default iosAuth

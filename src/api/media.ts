@@ -1,11 +1,10 @@
-import { isAudioModerated, isModerated } from '../utils/moderation'
+import { isAudioModerated, isModerated, isRestrictedNsfw } from '../utils/moderation'
 import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
 import { parseByteRange } from '../utils'
 import { stripOriginSpecificHeaders } from '../utils/public-cache'
 import { PNG_MAX_INPUT_BYTES, scalePng } from '../utils/png-scale'
-import { isNsfwBlocked } from '../ai/nsfw'
 import { isDurableObjectId } from '../utils/durable-object-id'
 import {
 	VIDEO_MAX_MP3_BYTES,
@@ -271,7 +270,7 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 		const cached = await edgeCache.match(cacheKey)
 		if (cached && cached.status === 200) {
 			const sourceId = /(?:^|,\s*)smol:([^,]+):media(?:,|$)/.exec(cached.headers.get('Cache-Tag') ?? '')?.[1]
-			if (await isAudioModerated(env.SMOL_D1, musicId, sourceId)) {
+			if (await isAudioModerated(env, musicId, sourceId)) {
 				await cached.body?.cancel().catch(() => {})
 				return c.body(null, 404, { 'Cache-Control': 'no-store' })
 			}
@@ -354,7 +353,7 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 	}
 
 	const sourceId = objectMeta.customMetadata?.smolId
-	if (await isAudioModerated(env.SMOL_D1, musicId, sourceId)) {
+	if (await isAudioModerated(env, musicId, sourceId)) {
 		return c.body(null, 404, { 'Cache-Control': 'no-store' })
 	}
 	const headers = buildSongHeaders(musicId, objectMeta)
@@ -570,17 +569,6 @@ image.get('/:id{.+\\.png}', async (c) => {
 const SMOL_ID_RE = /^[0-9a-f]{64}$/i
 const MUSIC_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/
 const VIDEO_CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=60'
-
-/**
- * Shared safety predicate for preview/video derivatives:
- * - Missing `nsfw` on a confirmed record is allowed (legacy rows predate moderation).
- * - Any present `nsfw` (object, JSON string, Llama Guard string, or malformed value) is normalized
- *   through `isNsfwBlocked` so legacy `"unsafe\nS12"` or unknown verdicts are always denied.
- */
-export function isRestrictedNsfw(nsfw: unknown): boolean {
-	if (nsfw == null) return false
-	return isNsfwBlocked(nsfw)
-}
 
 export function videoR2Key(smolId: string, musicId: string): string {
 	return `video/${VIDEO_MUX_VERSION}/${smolId}/${musicId}.mp4`

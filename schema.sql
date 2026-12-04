@@ -234,7 +234,8 @@ CREATE TABLE IF NOT EXISTS AuthChallenges (
     operation TEXT,
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL,
-    consumed_at TEXT
+    consumed_at TEXT,
+    consumption_id TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_auth_challenges_expires ON AuthChallenges(expires_at);
@@ -290,8 +291,10 @@ CREATE TABLE IF NOT EXISTS UserReports (
     reason TEXT NOT NULL,
     details TEXT,
     status TEXT NOT NULL DEFAULT 'open',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    request_key TEXT
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_reports_request ON UserReports(reporter_address, request_key);
 
 CREATE TABLE IF NOT EXISTS BlockedUsers (
     blocker_address TEXT NOT NULL,
@@ -322,3 +325,37 @@ CREATE TABLE IF NOT EXISTS DevicePushTokens (
 CREATE INDEX IF NOT EXISTS idx_device_push_tokens_address ON DevicePushTokens(address);
 CREATE INDEX IF NOT EXISTS idx_device_push_tokens_smol_id ON DevicePushTokens(smol_id);
 CREATE INDEX IF NOT EXISTS idx_device_push_tokens_session_id ON DevicePushTokens(session_id);
+CREATE TABLE IF NOT EXISTS AccountDeletionReceipts (
+    id TEXT PRIMARY KEY,
+    deleted_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS AccountDeletionCleanup (
+    receipt_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    next_attempt_at TEXT NOT NULL,
+    PRIMARY KEY (receipt_id, kind, target_id)
+);
+CREATE INDEX IF NOT EXISTS idx_account_cleanup_due ON AccountDeletionCleanup(next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS PlayReceipts (
+    id TEXT PRIMARY KEY,
+    smol_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_play_receipts_expires ON PlayReceipts(expires_at);
+CREATE TRIGGER IF NOT EXISTS count_accepted_play AFTER INSERT ON PlayReceipts BEGIN
+    UPDATE Smols SET Plays = Plays + 1 WHERE Id = NEW.smol_id;
+END;
+
+CREATE TABLE IF NOT EXISTS ViewReceipts (
+    id TEXT PRIMARY KEY,
+    smol_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_view_receipts_expires ON ViewReceipts(expires_at);
+CREATE TRIGGER IF NOT EXISTS count_accepted_view AFTER INSERT ON ViewReceipts BEGIN
+    UPDATE Smols SET Views = Views + 1 WHERE Id = NEW.smol_id;
+END;

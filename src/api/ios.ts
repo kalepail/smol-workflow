@@ -6,12 +6,12 @@ import iosAuth from './ios-auth'
 import iosSafety from './ios-safety'
 import {
 	createNativeGeneration, deleteSmol, getCreated, getGenerationReceipt, getLiked, getSmol, getSmols,
-	retrySmol, swapSmol, toggleSmol,
+	retrySmol, swapSmol, setSmolVisibility,
 } from './smols'
 import { getArtistSmols } from './artists'
 import { getPlaylist } from './playlists'
 import { getSearch, getSimilar } from './search'
-import { getLikes, putLike } from './likes'
+import { deleteLike, getLikes, setLike } from './likes'
 import { getQuota } from './quota'
 import { recordPlay } from './plays'
 import {
@@ -45,7 +45,8 @@ ios.get('/created', requireNativeAuth, getCreated)
 ios.get('/created/pending', requireNativeAuth, getPendingSmols)
 ios.get('/liked', requireNativeAuth, getLiked)
 ios.get('/likes', requireNativeAuth, getLikes)
-ios.put('/likes/:id', requireNativeAuth, putLike)
+ios.put('/likes/:id', requireNativeAuth, setLike)
+ios.delete('/likes/:id', requireNativeAuth, deleteLike)
 ios.get('/quota', requireNativeAuth, getQuota)
 ios.post('/plays/:musicId', requireNativeAuth, recordPlay)
 
@@ -67,7 +68,7 @@ ios.post('/generations/:id/retry', requireNativeAuth, async (c) => {
 	if (!response.ok) return response
 	return c.json({ smolId: await response.text() })
 })
-ios.put('/smols/:id', requireNativeAuth, toggleSmol)
+ios.put('/smols/:id', requireNativeAuth, setSmolVisibility)
 ios.put('/smols/:smol_id/:song_id', requireNativeAuth, swapSmol)
 ios.delete('/smols/:id', requireNativeAuth, deleteSmol)
 

@@ -190,7 +190,7 @@ export interface QuotaRevertFallbackResult {
 }
 
 export type PlayBeaconAdmitResult =
-	| { admitted: true }
+	| { admitted: true; receiptId: string }
 	| { admitted: false; deduped: true; rateLimited?: false }
 	| { admitted: false; deduped?: false; rateLimited: true; retryAfter: number }
 
@@ -689,6 +689,14 @@ export class UserQuotaDO extends DurableObject<Env> {
 				this.sql.exec(`INSERT OR IGNORE INTO _sql_schema_migrations (id) VALUES (8)`)
 			})
 			version = 8
+		}
+
+		if (version < 9) {
+			this.ctx.storage.transactionSync(() => {
+				this.sql.exec('ALTER TABLE play_beacon_dedupe ADD COLUMN receipt_id TEXT')
+				this.sql.exec('CREATE INDEX idx_play_beacon_receipt ON play_beacon_dedupe(receipt_id) WHERE receipt_id IS NOT NULL')
+				this.sql.exec('INSERT INTO _sql_schema_migrations (id) VALUES (9)')
+			})
 		}
 	}
 
@@ -2249,28 +2257,16 @@ export class UserQuotaDO extends DurableObject<Env> {
 			this.sql.exec(`DELETE FROM play_beacon_dedupe WHERE expires_at_ms <= ?`, nowMs)
 			this.sql.exec(`DELETE FROM play_beacon_rate WHERE expires_at_ms <= ?`, nowMs)
 
-			const songHit = this.sql
-				.exec<{ expires_at_ms: number }>(
-					`SELECT expires_at_ms FROM play_beacon_dedupe WHERE dedupe_key = ? AND expires_at_ms > ?`,
-					params.songDedupeKey,
-					nowMs
-				)
-				.toArray()
-			if (songHit.length > 0) {
-				return { admitted: false, deduped: true }
-			}
-
-			if (params.playIdDedupeKey) {
-				const playIdHit = this.sql
-					.exec<{ expires_at_ms: number }>(
-						`SELECT expires_at_ms FROM play_beacon_dedupe WHERE dedupe_key = ? AND expires_at_ms > ?`,
-						params.playIdDedupeKey,
-						nowMs
-					)
-					.toArray()
-				if (playIdHit.length > 0) {
-					return { admitted: false, deduped: true }
+			const [hit] = this.sql.exec<{ dedupe_key: string; receipt_id: string | null }>(`
+				SELECT dedupe_key, receipt_id FROM play_beacon_dedupe WHERE dedupe_key IN (?, ?)
+				ORDER BY dedupe_key = ? DESC LIMIT 1
+			`, params.songDedupeKey, params.playIdDedupeKey ?? null, params.playIdDedupeKey ?? null).toArray()
+			if (hit) {
+				if (params.playIdDedupeKey && hit.dedupe_key === params.songDedupeKey) {
+					this.sql.exec('INSERT INTO play_beacon_dedupe (dedupe_key, expires_at_ms, receipt_id) VALUES (?, ?, ?)',
+						params.playIdDedupeKey, nowMs + playIdTtlMs, hit.receipt_id)
 				}
+				return hit.receipt_id ? { admitted: true, receiptId: hit.receipt_id } : { admitted: false, deduped: true }
 			}
 
 			const minuteBucket = Math.floor(nowMs / BURST_WINDOW_MS)
@@ -2301,21 +2297,24 @@ export class UserQuotaDO extends DurableObject<Env> {
 				bucketEndMs
 			)
 
-			// Commit dedupe markers atomically BEFORE D1 write so overlapping duplicates are blocked immediately
+			// Keep the receipt on pending markers so retries can finish an uncertain D1 write.
+			const receiptId = crypto.randomUUID()
 			this.sql.exec(
-				`INSERT OR REPLACE INTO play_beacon_dedupe (dedupe_key, expires_at_ms) VALUES (?, ?)`,
+				`INSERT INTO play_beacon_dedupe (dedupe_key, expires_at_ms, receipt_id) VALUES (?, ?, ?)`,
 				params.songDedupeKey,
-				nowMs + cooldownMs
+				nowMs + cooldownMs,
+				receiptId
 			)
 			if (params.playIdDedupeKey) {
 				this.sql.exec(
-					`INSERT OR REPLACE INTO play_beacon_dedupe (dedupe_key, expires_at_ms) VALUES (?, ?)`,
+					`INSERT INTO play_beacon_dedupe (dedupe_key, expires_at_ms, receipt_id) VALUES (?, ?, ?)`,
 					params.playIdDedupeKey,
-					nowMs + playIdTtlMs
+					nowMs + playIdTtlMs,
+					receiptId
 				)
 			}
 
-			return { admitted: true }
+			return { admitted: true, receiptId }
 		})
 
 		if (result.admitted) {
@@ -2688,18 +2687,7 @@ export class UserQuotaDO extends DurableObject<Env> {
 		})
 	}
 
-	/**
-	 * Release dedupe markers ONLY after confirmed D1 404 (`changes === 0`), while preserving the rate counter.
-	 */
-	async releasePlayBeaconDedupe(params: {
-		songDedupeKey: string
-		playIdDedupeKey?: string
-	}): Promise<void> {
-		this.ctx.storage.transactionSync(() => {
-			this.sql.exec(`DELETE FROM play_beacon_dedupe WHERE dedupe_key = ?`, params.songDedupeKey)
-			if (params.playIdDedupeKey) {
-				this.sql.exec(`DELETE FROM play_beacon_dedupe WHERE dedupe_key = ?`, params.playIdDedupeKey)
-			}
-		})
+	async completePlayBeacon(receiptId: string) {
+		this.sql.exec('UPDATE play_beacon_dedupe SET receipt_id = NULL WHERE receipt_id = ?', receiptId)
 	}
 }

@@ -18,6 +18,7 @@ import { bytesEqual } from '../utils/bytes'
 import { AUTH_ORIGIN, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
 import { assertActiveAccount } from '../utils/account-status'
 import { readJsonBody } from '../utils/http'
+import { verifyStoredPasskey } from '../utils/stored-passkey'
 
 const auth = new Hono<HonoEnv>()
 
@@ -213,23 +214,25 @@ auth.post('/login', async (c) => {
 				throw new HTTPException(400, { message: 'Missing required login fields' })
 			}
 			const proof = await prepareLoginChallenge('signin', contractId)
-			await verifyAuthentication(
-				host,
-				keyId,
-				contractId,
-				response as AuthenticationResponseJSON,
-				env.RPC_URL,
-				protocol,
-				env.KALE_WORKER,
-				{ allowLocalhost, expectedChallenge: proof.challenge },
-			)
+			const user = await env.SMOL_D1.prepare('SELECT Username, Key_Id, Passkey_Public_Key FROM Users WHERE Address = ?')
+				.bind(contractId).first<{ Username: string; Key_Id: string | null; Passkey_Public_Key: string | null }>()
+			if (user?.Passkey_Public_Key) {
+				const canonical = normalizeBase64UrlId(keyId)?.canonical
+				if (!proof.bound || !canonical || canonical !== user.Key_Id || derivePasskeyKitContractId(canonical) !== contractId) {
+					throw new HTTPException(400, { message: 'A bound challenge for the original passkey is required' })
+				}
+				await verifyStoredPasskey(canonical, user.Passkey_Public_Key, response, proof.challenge)
+				verifiedKeyId = canonical
+			} else {
+				await verifyAuthentication(
+					host, keyId, contractId, response as AuthenticationResponseJSON, env.RPC_URL, protocol, env.KALE_WORKER,
+					{ allowLocalhost, expectedChallenge: proof.challenge },
+				)
+				verifiedKeyId = keyId
+			}
 			await proof.consume()
 			await assertActiveAccount(env.SMOL_D1, contractId)
-			const user = await env.SMOL_D1.prepare(`SELECT Username FROM Users WHERE "Address" = ?1`)
-				.bind(contractId)
-				.first()
 			username = user?.Username ?? 'Smol'
-			verifiedKeyId = keyId
 			verifiedContractId = contractId
 			break
 		}

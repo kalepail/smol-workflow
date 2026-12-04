@@ -146,6 +146,7 @@ export function extractTextGenerationContent(response: unknown): string | Record
 
 type SmolSearchRow = {
 	Id: string
+	Address: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -192,6 +193,7 @@ export type SearchBackfillCronResult = {
 
 export type SearchResultItem = {
 	Id: string
+	Address: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -1755,7 +1757,7 @@ async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Prom
 	const placeholders = ids.map((_, index) => `?${index + 1}`).join(', ')
 	const filter = catalogFilter('Smols', viewer)
 	const rows = await env.SMOL_D1.prepare(`
-		SELECT Id, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public
+		SELECT Id, Address, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public
 		FROM Smols
 		WHERE Id IN (${placeholders}) AND ${filter.sql}
 	`)
@@ -1904,6 +1906,7 @@ async function hydrateRankedCandidates(env: Env, ranked: RankedCandidate[], limi
 
 			results.push({
 				Id: row.Id,
+				Address: row.Address,
 				Title: row.Title,
 				Song_1: row.Song_1,
 				Mint_Token: row.Mint_Token,

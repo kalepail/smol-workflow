@@ -3,18 +3,18 @@ import { isWorkflowAlreadyExistsError, isWorkflowNotFoundError } from '../utils/
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
 import { parseAuth, optionalAuth, requireAdmin } from '../middleware/auth'
-import { parsePaginationParams, buildCursorWhereClause, paginate } from '../utils/pagination'
+import { catalogPagination, buildCursorWhereClause, paginate } from '../utils/pagination'
 import { purgeCacheByTags } from '../utils/cache'
 import { artistSmolsCacheTag, playlistCacheTags } from '../utils/cache-tags'
 import { getPendingSmols, insertPendingSmol, updatePendingSmol } from '../utils/pending-smols'
 import { assertActiveAccount } from '../utils/account-status'
-import { catalogFilter, catalogViewer, isModerated } from '../utils/moderation'
+import { catalogFilter, catalogViewer, isModerated, isRestrictedNsfw } from '../utils/moderation'
 import { privateNoStore, readJsonBody, runBackground } from '../utils/http'
 import { publicCache } from '../utils/public-cache'
 import { assertNoUnresolvedMintReceipt, MintIneligible } from '../utils/mint-eligibility'
 import { isDurableObjectId } from '../utils/durable-object-id'
 import { VIDEO_MAX_MP3_BYTES, VIDEO_MAX_PNG_BYTES } from '../utils/mp4-mux'
-import { isRestrictedNsfw, videoPublicPath, videoR2Key } from './media'
+import { videoPublicPath, videoR2Key } from './media'
 import { queueSearchDeletionById } from '../utils/search'
 import { requireOwnedVisibilityToggle, syncSearchVisibilityAfterToggle } from '../utils/search-visibility'
 import { isNsfwBlocked, normalizeNsfwResult } from '../ai/nsfw'
@@ -38,6 +38,7 @@ const MAX_INSTRUMENTAL_PROMPT_LENGTH = 380
 
 interface SmolListItem {
 	Id: string
+	Address: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -351,18 +352,22 @@ async function checkSongReferenceStatus(env: Env, musicId: string): Promise<'ref
 
 /** One `LIMIT + 1` page of smol list items from `from` (aliased `s`), newest first. */
 async function listSmols(c: Context<HonoEnv>, from: string, conditions: string, bindings: unknown[]) {
-	const { limit, cursor } = parsePaginationParams(new URL(c.req.url))
+	const { limit, cursor, scope } = catalogPagination(c)
 	const filter = catalogFilter('s', catalogViewer(c))
 	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `${conditions} AND ${filter.sql}`, 's.')
 	const native = c.get('native')
 	const { results } = await c.env.SMOL_D1.prepare(`
-		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public${native ? ', s.Address, u.Username' : ''}
+		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public, s.Address${native ? ', u.Username' : ''}
 		FROM ${from}${native ? ' LEFT JOIN Users u ON u.Address = s.Address' : ''}
 		WHERE ${where}
 		ORDER BY s.Created_At DESC, s.Id DESC
 		LIMIT ?
 	`).bind(...bindings, ...filter.bindings, ...cursorBindings, limit + 1).all<SmolListItem>()
-	const { items, pagination } = paginate(results, limit)
+	const { items, pagination } = paginate(results, limit, scope)
+	if (native && items.length) {
+		const records = await c.env.SMOL_KV.get<WorkflowSteps>(items.map(({ Id }) => Id), 'json')
+		return { smols: items.map((item) => ({ ...item, playable: !isRestrictedNsfw(records.get(item.Id)?.nsfw) })), pagination }
+	}
 	return { smols: items, pagination }
 }
 
@@ -477,14 +482,21 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 			}
 		}
 
-		// Increment views non-blockingly unless caller explicitly opts out (e.g. oEmbed / embed player)
+		// Count keyed opens atomically so a transport retry can safely reuse the same key.
+		const viewKey = req.header('Idempotency-Key')
 		if (req.query('no_view') !== '1') {
-			runBackground(
-				c,
-				env.SMOL_D1.prepare('UPDATE Smols SET Views = Views + 1 WHERE Id = ?')
-					.bind(id)
-					.run()
-			)
+			if (viewKey !== undefined) {
+				if (!/^[A-Za-z0-9_.:-]{1,128}$/.test(viewKey)) throw new HTTPException(400, { message: 'Invalid Idempotency-Key' })
+				const viewer = payload?.sub ?? null
+				const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify([id, viewer, viewKey])))
+				await env.SMOL_D1.prepare(`
+					INSERT INTO ViewReceipts (id, smol_id, expires_at)
+					SELECT ?1, Id, ?2 FROM Smols WHERE Id = ?3
+					ON CONFLICT (id) DO NOTHING
+				`).bind(Buffer.from(digest).toString('hex'), Date.now() + 24 * 60 * 60_000, id).run()
+			} else {
+				runBackground(c, env.SMOL_D1.prepare('UPDATE Smols SET Views = Views + 1 WHERE Id = ?').bind(id).run())
+			}
 		}
 
 		const kv_do = sanitizeKvDoForDetail(smol_kv)
@@ -506,11 +518,15 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 			kv_do,
 			d1: username ? { ...normalizedD1, Username: username } : normalizedD1,
 			liked,
+			...(c.get('native') ? { playable: !isRestrictedNsfw(smol_kv?.nsfw) } : {}),
 			video_eligible: videoEligible,
 			...(videoEligible && primaryMusicId ? { video_path: videoPublicPath(id, primaryMusicId) } : {}),
 		})
 
-		if (payload?.sub) {
+		if (viewKey !== undefined) {
+			response.headers.set('Cache-Control', 'private, no-store')
+			response.headers.set('CDN-Cache-Control', 'no-store')
+		} else if (payload?.sub) {
 			response.headers.set('Cache-Control', 'private, max-age=30')
 		} else {
 			response.headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=60')
@@ -1610,8 +1626,17 @@ function isMintedSmolRecord(record: { Mint_Token?: string | null; Mint_Amm?: str
 	return Boolean(record.Mint_Token?.trim() || record.Mint_Amm?.trim())
 }
 
-// Toggle public/private
-export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
+export async function setSmolVisibility(c: Context<HonoEnv, '/:id'>) {
+	const { public: isPublic } = await readJsonBody(c)
+	if (typeof isPublic !== 'boolean') throw new HTTPException(400, { message: 'public must be a boolean' })
+	return changeSmolVisibility(c, isPublic ? 1 : 0)
+}
+
+export function toggleSmol(c: Context<HonoEnv, '/:id'>) {
+	return changeSmolVisibility(c)
+}
+
+async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1) {
 	const { env, req } = c
 	const id = req.param('id')
 	const payload = c.get('jwtPayload')!
@@ -1623,10 +1648,7 @@ export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
 		WHERE Id = ?1 AND "Address" = ?2
 	`).bind(id, payload.sub)
 
-	const [smolRecord, playlistTitles] = await Promise.all([
-		selectVisibility().first<VisibilityRow>(),
-		getPlaylistTitlesForSmol(env, id),
-	])
+	const smolRecord = await selectVisibility().first<VisibilityRow>()
 
 	if (!smolRecord) {
 		throw new HTTPException(404, { message: 'Smol not found or not owned by you' })
@@ -1636,7 +1658,9 @@ export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
 	// Block hiding minted songs (on-chain collectibles must remain public).
 	// Require authoritative KV + unambiguous safe classification ONLY when publishing (0 -> 1).
 	const currentPublic = smolRecord.Public === 1 ? 1 : 0
-	const targetPublic = currentPublic === 1 ? 0 : 1
+	const targetPublic = desired ?? (currentPublic === 1 ? 0 : 1)
+
+	if (desired !== undefined && currentPublic === desired) return c.body(null, 204)
 
 	if (targetPublic === 0 && isMintedSmolRecord(smolRecord)) {
 		throw new HTTPException(409, { message: 'Minted songs must remain public' })
@@ -1664,10 +1688,10 @@ export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
 		UPDATE Smols
 		SET Public = ?1
 		WHERE Id = ?2 AND "Address" = ?3 AND Public = ?4
+			AND NOT EXISTS (SELECT 1 FROM ContentModeration WHERE target_id = ?2 AND status IN ('held', 'removed'))
 	`
 
-	// The compare-and-set and the re-read run in one atomic D1 batch (one round trip).
-	const [, reread] = await env.SMOL_D1.batch<VisibilityRow>([
+	const [change, reread] = await env.SMOL_D1.batch<VisibilityRow>([
 		env.SMOL_D1.prepare(updateSql).bind(targetPublic, id, payload.sub, currentPublic),
 		selectVisibility(),
 	])
@@ -1677,7 +1701,10 @@ export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
 	if (targetPublic === 0 && visibleUpdate.Public === 1 && updated && isMintedSmolRecord(updated)) {
 		throw new HTTPException(409, { message: 'Minted songs must remain public' })
 	}
-	const playlistTags = await playlistCacheTags(playlistTitles)
+	if (!change.meta.changes && visibleUpdate.Public !== targetPublic && (desired !== undefined || targetPublic === 1)) {
+		throw new HTTPException(409, { message: 'Smol visibility could not be changed' })
+	}
+	const playlistTags = await playlistCacheTags(await getPlaylistTitlesForSmol(env, id))
 
 	runBackground(
 		c,
@@ -1733,6 +1760,8 @@ export async function swapSmol(c: Context<HonoEnv, '/:smol_id/:song_id'>) {
 		.run()
 
 	if (result.meta.changes === 0) {
+		if (c.get('native') && await env.SMOL_D1.prepare('SELECT 1 FROM Smols WHERE Id = ? AND Song_1 = ? AND Address = ?')
+			.bind(smol_id, song_id, payload.sub).first()) return c.body(null, 204)
 		throw new HTTPException(404, { message: 'No record found or no update needed' })
 	}
 
@@ -1801,9 +1830,9 @@ async function deleteSmolGuarded(env: Env, smol: DeletableSmol, extraGuard = '',
 	return [...await cleanDeletedSmol(env, smol), ...playlistTags]
 }
 
-export async function cleanDeletedSmol(env: Env, smol: DeletableSmol) {
-	const steps = await env.SMOL_KV.get<WorkflowSteps>(smol.Id, 'json').catch(() => null)
-	const musicIds = [...new Set([smol.Song_1, smol.Song_2, ...(steps?.songs ?? []).map((song) => song?.music_id)]
+export async function cleanDeletedSmol(env: Env, smol: Pick<DeletableSmol, 'Id' | 'Address' | 'Song_1' | 'Song_2'>, savedMusicIds?: string[]) {
+	const steps = savedMusicIds ? null : await env.SMOL_KV.get<WorkflowSteps>(smol.Id, 'json').catch(() => null)
+	const musicIds = savedMusicIds ?? [...new Set([smol.Song_1, smol.Song_2, ...(steps?.songs ?? []).map((song) => song?.music_id)]
 		.filter((musicId): musicId is string => typeof musicId === 'string' && musicId.length > 0))]
 	const cleanup = await Promise.allSettled([
 		(async () => {
@@ -1814,12 +1843,17 @@ export async function cleanDeletedSmol(env: Env, smol: DeletableSmol) {
 		queueSearchDeletionById(env, smol.Id),
 		// A retry or swap can share an MP3: delete it only once no remaining Smols row references it.
 		...musicIds.map(async (musicId) => {
-			if (await checkSongReferenceStatus(env, musicId) === 'unreferenced') await env.SMOL_BUCKET.delete(`${musicId}.mp3`)
+			const referenced = await checkSongReferenceStatus(env, musicId)
+			if (referenced === 'unreferenced') await env.SMOL_BUCKET.delete(`${musicId}.mp3`)
+			if (savedMusicIds && referenced === 'unknown') throw new Error('Could not confirm audio references')
 		}),
 		...musicIds.map((musicId) => env.SMOL_BUCKET.delete(videoR2Key(smol.Id, musicId))),
 	])
 	for (const outcome of cleanup) {
-		if (outcome.status === 'rejected') console.warn('Smol deletion cleanup failed:', smol.Id, outcome.reason)
+		if (outcome.status === 'rejected') {
+			if (savedMusicIds) throw outcome.reason
+			console.warn('Smol deletion cleanup failed:', smol.Id, outcome.reason)
+		}
 	}
 
 	return [
