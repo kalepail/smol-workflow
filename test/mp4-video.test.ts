@@ -233,10 +233,10 @@ test('GET/HEAD /video/v1/:smolId/:musicId.mp4 persists to R2, coalesces cold hit
 			},
 		},
 		SMOL_D1: {
-			prepare() {
+			prepare(sql: string) {
 				return {
 					bind() {
-						return { first: async () => d1Row, run: async () => ({ success: true }) }
+						return { first: async () => sql.includes('FROM ContentModeration') ? null : d1Row, run: async () => ({ success: true }) }
 					},
 				}
 			},
@@ -372,11 +372,12 @@ test('oversized MP3 (>9 MiB) returns 422 on head check without reading MP3 body,
 		},
 		SMOL_KV: { get: async () => ({ lyrics: { title: 'Long Song' } }) },
 		SMOL_D1: {
-			prepare() {
+			prepare(sql: string) {
 				return {
 					bind() {
 						return {
-							first: async () => ({ Id: smolId, Title: 'Long Song', Public: 1, Song_1: bigSong, Song_2: null }),
+							first: async () => sql.includes('FROM ContentModeration') ? null
+								: ({ Id: smolId, Title: 'Long Song', Public: 1, Song_1: bigSong, Song_2: null }),
 							run: async () => ({ success: true }),
 						}
 					},

@@ -15,6 +15,9 @@ import {
 	type Protocol,
 } from '../passkey'
 import { bytesEqual } from '../utils/bytes'
+import { AUTH_ORIGIN, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
+import { assertActiveAccount } from '../utils/account-status'
+import { readJsonBody } from '../utils/http'
 
 const auth = new Hono<HonoEnv>()
 
@@ -45,6 +48,17 @@ async function enforceAuthNoStore(c: Context<HonoEnv, string>, next: Next) {
 		c.res = withNoStore(c.res, cacheControl)
 	}
 }
+
+auth.post('/auth/challenge', enforceAuthNoStore, async (c) => {
+	const { purpose, subject } = await readJsonBody(c)
+	if (purpose !== 'signin' && purpose !== 'signup') {
+		throw new HTTPException(400, { message: 'Invalid passkey challenge purpose' })
+	}
+	if (subject !== undefined && (typeof subject !== 'string' || !StrKey.isValidContract(subject))) {
+		throw new HTTPException(400, { message: 'Invalid challenge subject' })
+	}
+	return c.json(await issueAuthChallenge(c.env.SMOL_D1, { purpose, channel: 'web', subject }))
+})
 
 auth.use('/login', enforceAuthNoStore)
 auth.use('/logout', enforceAuthNoStore)
@@ -111,6 +125,17 @@ auth.post('/login', async (c) => {
 	}
 
 	const allowLocalhost = env.ALLOW_LOCALHOST_ORIGINS === 'true'
+	async function prepareLoginChallenge(purpose: 'signup' | 'signin', subject: string) {
+		const proof = await prepareAuthChallenge(env.SMOL_D1, response, { purpose, channel: 'web', subject }, {
+			challengeId: body.challengeId,
+			allowLegacy: env.LOGIN_CHALLENGE_MODE !== 'enforce',
+		})
+		if (proof.bound && host !== AUTH_ORIGIN && !host?.startsWith(AUTH_ORIGIN + '/')) {
+			throw new HTTPException(400, { message: 'Passkey origin does not match this domain' })
+		}
+		return proof
+	}
+
 	let verifiedKeyId: string
 	let verifiedContractId: string
 
@@ -141,10 +166,15 @@ auth.post('/login', async (c) => {
 				throw new HTTPException(403, { message: 'Contract ID does not match passkey credential' })
 			}
 
+			const proof = await prepareLoginChallenge('signup', contractId)
 			await verifyRegistration(host, response as RegistrationResponseJSON, {
 				allowLocalhost,
 				expectedKeyId: normalizedKeyId.canonical,
+				expectedChallenge: proof.challenge,
 			})
+
+			await proof.consume()
+			await assertActiveAccount(env.SMOL_D1, contractId)
 
 			const existingUser = await env.SMOL_D1.prepare(`SELECT 1 FROM Users WHERE "Address" = ?1 LIMIT 1`)
 				.bind(contractId)
@@ -182,6 +212,7 @@ auth.post('/login', async (c) => {
 			) {
 				throw new HTTPException(400, { message: 'Missing required login fields' })
 			}
+			const proof = await prepareLoginChallenge('signin', contractId)
 			await verifyAuthentication(
 				host,
 				keyId,
@@ -190,8 +221,10 @@ auth.post('/login', async (c) => {
 				env.RPC_URL,
 				protocol,
 				env.KALE_WORKER,
-				{ allowLocalhost },
+				{ allowLocalhost, expectedChallenge: proof.challenge },
 			)
+			await proof.consume()
+			await assertActiveAccount(env.SMOL_D1, contractId)
 			const user = await env.SMOL_D1.prepare(`SELECT Username FROM Users WHERE "Address" = ?1`)
 				.bind(contractId)
 				.first()
@@ -205,6 +238,7 @@ auth.post('/login', async (c) => {
 	}
 
 	const payload = {
+		iat: Math.floor(Date.now() / 1000),
 		sub: verifiedContractId,
 		key: verifiedKeyId,
 		usr: username,

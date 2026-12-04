@@ -151,7 +151,7 @@ test('HEAD, iOS bytes=0-1 probe, full matrix (cold + warm), 416 headers, If-Rang
 	assert.equal((await coldHead.arrayBuffer()).byteLength, 0)
 	assert.equal(r2.stats.getCalls, 0, 'HEAD must not read R2 body')
 	assert.equal(harness.getPlayIncrements(), 0, 'HEAD must not increment Plays')
-	assert.equal(harness.getD1ReadCalls(), 0, 'Media requests must not perform D1 reads')
+	assert.equal(harness.getD1ReadCalls(), 1, 'HEAD checks moderation before returning media')
 	assert.equal(coldHead.headers.get('Access-Control-Allow-Origin'), 'https://noot.smol.xyz')
 	const exposed = coldHead.headers.get('Access-Control-Expose-Headers') ?? ''
 	for (const hdr of ['Content-Range', 'Accept-Ranges', 'Content-Length', 'ETag']) {
@@ -364,7 +364,7 @@ test('BE-2 regressions: stale If-Range on bytes=0-1 probe counts 0 plays (cold +
 		}),
 		{
 			SMOL_BUCKET: createMockR2Bucket().bucket,
-			SMOL_D1: { prepare: () => ({ bind: () => ({ run: async () => ({}) }) }) },
+			SMOL_D1: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
 		} as unknown as Env,
 		mockCtx.ctx
 	)
@@ -422,7 +422,7 @@ test('BE-2 regressions: stale If-Range on bytes=0-1 probe counts 0 plays (cold +
 		}),
 		{
 			SMOL_BUCKET: createMockR2Bucket().bucket,
-			SMOL_D1: { prepare: () => ({ bind: () => ({ run: async () => ({}) }) }) },
+			SMOL_D1: { prepare: () => ({ bind: () => ({ first: async () => null }) }) },
 		} as unknown as Env,
 		mockCtx.ctx
 	)

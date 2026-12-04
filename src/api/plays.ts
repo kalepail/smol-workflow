@@ -128,7 +128,7 @@ async function extractOptionalPlayIdBounded(c: Context<HonoEnv>): Promise<string
  * and minute burst rate-limiting inside a fixed 64-shard SQLite Durable Object (`play-gate:00..63`)
  * BEFORE issuing the indexed D1 `UPDATE Smols SET Plays = Plays + 1`.
  */
-plays.post('/:musicId', optionalAuth, async (c) => {
+export async function recordPlay(c: Context<HonoEnv, '/:musicId'>) {
 	const rawMusicId = c.req.param('musicId')?.trim() || ''
 	const musicId = rawMusicId.endsWith('.mp3') ? rawMusicId.slice(0, -4) : rawMusicId
 
@@ -204,6 +204,7 @@ plays.post('/:musicId', optionalAuth, async (c) => {
 	const res = c.json({ ok: true, counted: true, mode: 'beacon' }, 200)
 	res.headers.set('Cache-Control', 'no-store')
 	return res
-})
+}
+plays.post('/:musicId', optionalAuth, recordPlay)
 
 export default plays

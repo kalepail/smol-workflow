@@ -6,6 +6,9 @@ import { parseAuth, optionalAuth, requireAdmin } from '../middleware/auth'
 import { parsePaginationParams, buildCursorWhereClause, paginate } from '../utils/pagination'
 import { purgeCacheByTags } from '../utils/cache'
 import { artistSmolsCacheTag, playlistCacheTags } from '../utils/cache-tags'
+import { getPendingSmols, insertPendingSmol, updatePendingSmol } from '../utils/pending-smols'
+import { assertActiveAccount } from '../utils/account-status'
+import { catalogFilter, catalogViewer, isModerated } from '../utils/moderation'
 import { privateNoStore, readJsonBody, runBackground } from '../utils/http'
 import { publicCache } from '../utils/public-cache'
 import { assertNoUnresolvedMintReceipt, MintIneligible } from '../utils/mint-eligibility'
@@ -276,7 +279,7 @@ async function loadRetryableSmolState(
  */
 async function getPublishedSmolRow(env: Env, id: string): Promise<SmolD1Record | null> {
 	return await env.SMOL_D1.prepare(
-		`SELECT Id, Song_1, Song_2, Mint_Token, Mint_Amm FROM Smols WHERE Id = ?1`
+		`SELECT Id, Song_1, Song_2, Mint_Token, Mint_Amm, Address FROM Smols WHERE Id = ?1`
 	)
 		.bind(id)
 		.first<SmolD1Record>()
@@ -316,7 +319,7 @@ async function inspectWorkflowInstanceState(
 	}
 }
 
-async function getPlaylistTitlesForSmol(env: Env, smolId: string): Promise<string[]> {
+export async function getPlaylistTitlesForSmol(env: Env, smolId: string): Promise<string[]> {
 	try {
 		const res = await env.SMOL_D1.prepare(`SELECT Title FROM Playlists WHERE Id = ?1`)
 			.bind(smolId)
@@ -349,24 +352,27 @@ async function checkSongReferenceStatus(env: Env, musicId: string): Promise<'ref
 /** One `LIMIT + 1` page of smol list items from `from` (aliased `s`), newest first. */
 async function listSmols(c: Context<HonoEnv>, from: string, conditions: string, bindings: unknown[]) {
 	const { limit, cursor } = parsePaginationParams(new URL(c.req.url))
-	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, conditions, 's.')
+	const filter = catalogFilter('s', catalogViewer(c))
+	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `${conditions} AND ${filter.sql}`, 's.')
+	const native = c.get('native')
 	const { results } = await c.env.SMOL_D1.prepare(`
-		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public
-		FROM ${from}
+		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public${native ? ', s.Address, u.Username' : ''}
+		FROM ${from}${native ? ' LEFT JOIN Users u ON u.Address = s.Address' : ''}
 		WHERE ${where}
 		ORDER BY s.Created_At DESC, s.Id DESC
 		LIMIT ?
-	`).bind(...bindings, ...cursorBindings, limit + 1).all<SmolListItem>()
+	`).bind(...bindings, ...filter.bindings, ...cursorBindings, limit + 1).all<SmolListItem>()
 	const { items, pagination } = paginate(results, limit)
 	return { smols: items, pagination }
 }
 
 // Get all public smols
-smols.get('/', publicCache, async (c) => {
+export async function getSmols(c: Context<HonoEnv, '/'>) {
 	const response = c.json(await listSmols(c, 'Smols s', 's.Public = 1', []))
 	response.headers.append('Cache-Tag', 'public-smols')
 	return response
-})
+}
+smols.get('/', publicCache, getSmols)
 
 const MAX_CREATED_QUERY_LENGTH = 100
 
@@ -381,7 +387,7 @@ function titleContainsPattern(query: string): string {
 
 // Get smols created by authenticated user (never shared-cached). Optional `q` filters by title,
 // case-insensitively, before cursor pagination; ownership stays the first condition.
-smols.get('/created', privateNoStore, parseAuth, async (c) => {
+export async function getCreated(c: Context<HonoEnv, '/created'>) {
 	const sub = c.get('jwtPayload')!.sub
 	const q = (c.req.query('q') ?? '').trim()
 	if (!q) {
@@ -392,157 +398,164 @@ smols.get('/created', privateNoStore, parseAuth, async (c) => {
 	}
 	const conditions = `s."Address" = ? AND LOWER(s.Title) LIKE ? ESCAPE '\\'`
 	return c.json(await listSmols(c, 'Smols s', conditions, [sub, titleContainsPattern(q)]))
-})
+}
+smols.get('/created', privateNoStore, parseAuth, getCreated)
+smols.get('/created/pending', privateNoStore, parseAuth, getPendingSmols)
 
 // Get smols liked by authenticated user (never shared-cached)
-smols.get('/liked', privateNoStore, parseAuth, async (c) => {
+export async function getLiked(c: Context<HonoEnv, '/liked'>) {
 	const from = 'Smols s INNER JOIN Likes l ON s.Id = l.Id'
 	return c.json(await listSmols(c, from, 'l."Address" = ?', [c.get('jwtPayload')!.sub]))
-})
+}
+smols.get('/liked', privateNoStore, parseAuth, getLiked)
 
 // Get specific smol by ID
-smols.get(
-	'/:id',
-	optionalAuth,
-	async (c) => {
-		const { env, req } = c
-		const id = req.param('id')
+export async function getSmol(c: Context<HonoEnv, '/:id'>) {
+	const { env, req } = c
+	const id = req.param('id')
 
-		const payload = c.get('jwtPayload')
-		let liked = false
+	const payload = c.get('jwtPayload')
+	let liked = false
 
-		const smol_d1 = await env.SMOL_D1.prepare(`SELECT * FROM Smols WHERE Id = ?1`)
-			.bind(id)
-			.first<SmolD1Record>()
+	if (await isModerated(env.SMOL_D1, id)) throw new HTTPException(404, { message: 'Smol not found' })
 
-		if (smol_d1) {
-			if (payload?.sub) {
-				const likedRow = await env.SMOL_D1.prepare(
-					`SELECT 1 FROM Likes WHERE Id = ?1 AND "Address" = ?2`
-				)
-					.bind(id, payload.sub)
-					.first()
+	const smol_d1 = await env.SMOL_D1.prepare(`SELECT * FROM Smols WHERE Id = ?1`)
+		.bind(id)
+		.first<SmolD1Record>()
 
-				liked = !!likedRow
-			}
-
-			let smol_kv: Record<string, any> | null = null
-			let username: string | null = null
-
-			const primaryMusicId = typeof smol_d1.Song_1 === 'string' && smol_d1.Song_1.trim() ? smol_d1.Song_1.trim() : null
-			const [kvResult, userRow, songHead, imageHead] = await Promise.all([
-				env.SMOL_KV.get(id, 'json') as Promise<Record<string, any> | null>,
-				smol_d1.Address
-					? env.SMOL_D1.prepare(`SELECT Username FROM Users WHERE "Address" = ?1`)
-						.bind(smol_d1.Address)
-						.first<{ Username?: string | null }>()
-						.catch(() => null)
-					: Promise.resolve(null),
-				primaryMusicId && env.SMOL_BUCKET?.head
-					? env.SMOL_BUCKET.head(`${primaryMusicId}.mp3`).catch(() => null)
-					: Promise.resolve(null),
-				primaryMusicId && env.SMOL_BUCKET?.head
-					? env.SMOL_BUCKET.head(`${id}.png`).catch(() => null)
-					: Promise.resolve(null),
-			])
-			smol_kv = kvResult
-			if (typeof userRow?.Username === 'string' && userRow.Username.trim()) {
-				username = userRow.Username.trim()
-			}
-
-			// Allow for KV propagation lag immediately after publish by consulting completed DO state
-			if (!smol_kv && isDurableObjectId(id)) {
-				try {
-					const doid = env.DURABLE_OBJECT.idFromString(id)
-					const stub = env.DURABLE_OBJECT.get(doid)
-					const doSteps = (await stub.getSteps()) as Record<string, any>
-					if (doSteps && Object.keys(doSteps).length > 0) {
-						smol_kv = doSteps
-					}
-				} catch {
-					// Keep null fallback
-				}
-			}
-
-			// Increment views non-blockingly unless caller explicitly opts out (e.g. oEmbed / embed player)
-			if (req.query('no_view') !== '1') {
-				runBackground(
-					c,
-					env.SMOL_D1.prepare('UPDATE Smols SET Views = Views + 1 WHERE Id = ?')
-						.bind(id)
-						.run()
-				)
-			}
-
-			const kv_do = sanitizeKvDoForDetail(smol_kv)
-			const normalizedD1 = normalizeD1DetailRow(smol_d1)
-			const videoEligible = Boolean(
-				primaryMusicId &&
-				smol_kv &&
-				!isRestrictedNsfw(smol_kv.nsfw) &&
-				(env as unknown as Record<string, string | undefined>).DISABLE_VIDEO_MUX !== 'true' &&
-				songHead &&
-				songHead.size > 0 &&
-				songHead.size <= VIDEO_MAX_MP3_BYTES &&
-				imageHead &&
-				imageHead.size > 0 &&
-				imageHead.size <= VIDEO_MAX_PNG_BYTES
+	if (smol_d1) {
+		const viewer = catalogViewer(c)
+		if (viewer && await env.SMOL_D1.prepare('SELECT 1 FROM BlockedUsers WHERE blocker_address = ? AND blocked_address = ?')
+			.bind(viewer, smol_d1.Address).first()) {
+			throw new HTTPException(404, { message: 'Smol not found' })
+		}
+		if (payload?.sub) {
+			const likedRow = await env.SMOL_D1.prepare(
+				`SELECT 1 FROM Likes WHERE Id = ?1 AND "Address" = ?2`
 			)
+				.bind(id, payload.sub)
+				.first()
 
-			const response = c.json({
-				kv_do,
-				d1: username ? { ...normalizedD1, Username: username } : normalizedD1,
-				liked,
-				video_eligible: videoEligible,
-				...(videoEligible && primaryMusicId ? { video_path: videoPublicPath(id, primaryMusicId) } : {}),
-			})
-
-			if (payload?.sub) {
-				response.headers.set('Cache-Control', 'private, max-age=30')
-			} else {
-				response.headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=60')
-				response.headers.append('Cache-Tag', `smol:${id}:anonymous`)
-			}
-
-			return response
+			liked = !!likedRow
 		}
 
-		// Not yet in D1 -> fetch from DO / workflow (in-progress SMOL)
-		if (!isDurableObjectId(id)) {
-			throw new HTTPException(404, { message: 'Smol not found' })
+		let smol_kv: Record<string, any> | null = null
+		let username: string | null = null
+
+		const primaryMusicId = typeof smol_d1.Song_1 === 'string' && smol_d1.Song_1.trim() ? smol_d1.Song_1.trim() : null
+		const [kvResult, userRow, songHead, imageHead] = await Promise.all([
+			env.SMOL_KV.get(id, 'json') as Promise<Record<string, any> | null>,
+			smol_d1.Address
+				? env.SMOL_D1.prepare(`SELECT Username FROM Users WHERE "Address" = ?1`)
+					.bind(smol_d1.Address)
+					.first<{ Username?: string | null }>()
+					.catch(() => null)
+				: Promise.resolve(null),
+			primaryMusicId && env.SMOL_BUCKET?.head
+				? env.SMOL_BUCKET.head(`${primaryMusicId}.mp3`).catch(() => null)
+				: Promise.resolve(null),
+			primaryMusicId && env.SMOL_BUCKET?.head
+				? env.SMOL_BUCKET.head(`${id}.png`).catch(() => null)
+				: Promise.resolve(null),
+		])
+		smol_kv = kvResult
+		if (typeof userRow?.Username === 'string' && userRow.Username.trim()) {
+			username = userRow.Username.trim()
 		}
 
-		const doid = env.DURABLE_OBJECT.idFromString(id)
-		const stub = env.DURABLE_OBJECT.get(doid)
-		const instance = await new Promise<WorkflowInstance | null>(async (resolve) => {
+		// Allow for KV propagation lag immediately after publish by consulting completed DO state
+		if (!smol_kv && isDurableObjectId(id)) {
 			try {
-				resolve(await env.WORKFLOW.get(id))
+				const doid = env.DURABLE_OBJECT.idFromString(id)
+				const stub = env.DURABLE_OBJECT.get(doid)
+				const doSteps = (await stub.getSteps()) as Record<string, any>
+				if (doSteps && Object.keys(doSteps).length > 0) {
+					smol_kv = doSteps
+				}
 			} catch {
-				resolve(null)
+				// Keep null fallback
 			}
-		})
-
-		const steps = (await stub.getSteps()) as Record<string, any> || {}
-		const wfStatus = instance && (await instance.status())
-
-		if (!payload?.sub || steps?.payload?.address !== payload.sub) {
-			throw new HTTPException(404, { message: 'Smol not found' })
 		}
 
-		const failure = getSmolFailure(steps, wfStatus)
-		const kv_do = sanitizeKvDoForDetail(steps, failure)
+		// Increment views non-blockingly unless caller explicitly opts out (e.g. oEmbed / embed player)
+		if (req.query('no_view') !== '1') {
+			runBackground(
+				c,
+				env.SMOL_D1.prepare('UPDATE Smols SET Views = Views + 1 WHERE Id = ?')
+					.bind(id)
+					.run()
+			)
+		}
+
+		const kv_do = sanitizeKvDoForDetail(smol_kv)
+		const normalizedD1 = normalizeD1DetailRow(smol_d1)
+		const videoEligible = Boolean(
+			primaryMusicId &&
+			smol_kv &&
+			!isRestrictedNsfw(smol_kv.nsfw) &&
+			(env as unknown as Record<string, string | undefined>).DISABLE_VIDEO_MUX !== 'true' &&
+			songHead &&
+			songHead.size > 0 &&
+			songHead.size <= VIDEO_MAX_MP3_BYTES &&
+			imageHead &&
+			imageHead.size > 0 &&
+			imageHead.size <= VIDEO_MAX_PNG_BYTES
+		)
 
 		const response = c.json({
 			kv_do,
-			wf: sanitizeWorkflowStatusForDetail(wfStatus),
+			d1: username ? { ...normalizedD1, Username: username } : normalizedD1,
 			liked,
+			video_eligible: videoEligible,
+			...(videoEligible && primaryMusicId ? { video_path: videoPublicPath(id, primaryMusicId) } : {}),
 		})
 
-		response.headers.set('Cache-Control', 'no-store')
+		if (payload?.sub) {
+			response.headers.set('Cache-Control', 'private, max-age=30')
+		} else {
+			response.headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=60')
+			response.headers.append('Cache-Tag', `smol:${id}:anonymous`)
+		}
 
 		return response
 	}
-)
+
+	// Not yet in D1 -> fetch from DO / workflow (in-progress SMOL)
+	if (!isDurableObjectId(id)) {
+		throw new HTTPException(404, { message: 'Smol not found' })
+	}
+
+	const doid = env.DURABLE_OBJECT.idFromString(id)
+	const stub = env.DURABLE_OBJECT.get(doid)
+	const instance = await new Promise<WorkflowInstance | null>(async (resolve) => {
+		try {
+			resolve(await env.WORKFLOW.get(id))
+		} catch {
+			resolve(null)
+		}
+	})
+
+	const steps = (await stub.getSteps()) as Record<string, any> || {}
+	const wfStatus = instance && (await instance.status())
+
+	if (!payload?.sub || steps?.payload?.address !== payload.sub) {
+		throw new HTTPException(404, { message: 'Smol not found' })
+	}
+
+	const failure = getSmolFailure(steps, wfStatus)
+	const kv_do = sanitizeKvDoForDetail(steps, failure)
+
+	const response = c.json({
+		kv_do,
+		wf: sanitizeWorkflowStatusForDetail(wfStatus),
+		liked,
+	})
+
+	response.headers.set('Cache-Control', 'no-store')
+
+	return response
+}
+smols.get('/:id', optionalAuth, getSmol)
 
 interface CreateSmolBody {
 	prompt?: unknown
@@ -556,7 +569,8 @@ interface CreateSmolBody {
 async function createSmolGeneration(
 	c: Context<HonoEnv>,
 	ownerAddress: string,
-	body: CreateSmolBody
+	body: CreateSmolBody,
+	requestKey?: string,
 ) {
 	const { env } = c
 
@@ -583,7 +597,48 @@ async function createSmolGeneration(
 		? body.playlist.trim()
 		: undefined
 
-	const instanceId = env.DURABLE_OBJECT.newUniqueId().toString()
+	const db = env.SMOL_D1
+	await assertActiveAccount(db, ownerAddress)
+	const params = {
+		address: ownerAddress,
+		prompt: body.prompt,
+		public: typeof body.public === 'boolean' ? body.public : true,
+		instrumental: isInstrumental,
+		...(normalizedPlaylist ? { playlist: normalizedPlaylist } : {}),
+		provider,
+	}
+	let instanceId = env.DURABLE_OBJECT.newUniqueId().toString()
+	if (requestKey) {
+		const digest = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(params))))
+			.toString('base64url')
+		await db.batch([
+			db.prepare(`INSERT OR IGNORE INTO GenerationReceipts (owner, request_key, smol_id, status, created_at, request_digest)
+				SELECT ?1, ?2, ?3, 'admitting', ?4, ?5
+				WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`)
+				.bind(ownerAddress, requestKey, instanceId, new Date().toISOString(), digest),
+			db.prepare(`INSERT OR IGNORE INTO PendingSmols (id, address, provider, created_at, updated_at)
+				SELECT smol_id, owner, ?3, created_at, created_at FROM GenerationReceipts
+				WHERE owner = ?1 AND request_key = ?2 AND status = 'admitting'
+					AND NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`)
+				.bind(ownerAddress, requestKey, provider),
+		])
+		const receipt = await readGenerationReceipt(db, ownerAddress, requestKey)
+		if (!receipt) throw new HTTPException(403, { message: 'Account unavailable' })
+		if (receipt.request_digest !== digest) {
+			return c.json({ error: 'Idempotency-Key already used for a different generation', code: 'IDEMPOTENCY_CONFLICT' }, 409)
+		}
+		instanceId = receipt.smol_id
+		if (receipt.status !== 'admitting') return c.json({ smolId: instanceId })
+	} else {
+		await insertPendingSmol(db, instanceId, ownerAddress, provider).run()
+	}
+
+	async function accepted() {
+		if (!requestKey) return c.text(instanceId)
+		await db.prepare("UPDATE GenerationReceipts SET status = 'queued' WHERE smol_id = ? AND status = 'admitting'")
+			.bind(instanceId).run()
+		return c.json({ smolId: instanceId })
+	}
 
 	// Enforce per-user UTC-day quota (+ optional burst guard & soft daily global circuit breaker)
 	let reserveResult: Awaited<ReturnType<typeof reserveGenerationQuota>>
@@ -594,23 +649,21 @@ async function createSmolGeneration(
 			provider,
 		})
 	} catch {
+		if (!requestKey) await db.prepare('DELETE FROM PendingSmols WHERE id = ?').bind(instanceId).run().catch(() => {})
 		throw new HTTPException(503, { message: 'Unable to verify generation quota right now; please try again' })
 	}
 
 	if (!reserveResult.ok) {
+		if (!requestKey) await db.prepare('DELETE FROM PendingSmols WHERE id = ?').bind(instanceId).run()
 		if (reserveResult.code === 'quota_exceeded') {
+			if (requestKey) await updatePendingSmol(db, instanceId, { status: 'failed' })
 			return buildQuotaExceededResponse(reserveResult.payload)
 		}
 		throw new HTTPException(409, { message: 'Generation quota conflict; please try again' })
 	}
 
 	const workflowParams: WorkflowParams = {
-		address: ownerAddress,
-		prompt: body.prompt,
-		public: typeof body.public === 'boolean' ? body.public : true,
-		instrumental: isInstrumental,
-		...(normalizedPlaylist ? { playlist: normalizedPlaylist } : {}),
-		provider,
+		...params,
 		quota_reservation_id: instanceId,
 		quota_day_key: reserveResult.dayKey,
 		quota_provider: provider,
@@ -630,8 +683,8 @@ async function createSmolGeneration(
 	}
 
 	try {
-		if (typeof doStub.saveSteps === 'function') {
-			await doStub.saveSteps({
+		if (requestKey || typeof doStub.saveSteps === 'function') {
+			const entries = {
 				payload: {
 					address: workflowParams.address,
 					prompt: workflowParams.prompt,
@@ -647,19 +700,22 @@ async function createSmolGeneration(
 				quota_reservation_id: instanceId,
 				quota_day_key: reserveResult.dayKey,
 				quota_provider: provider,
-			})
+			}
+			if (requestKey) await stub.seedGenerationIfEmpty(entries)
+			else await doStub.saveSteps!(entries)
 		} else {
 			await doStub.saveStep('payload', workflowParams)
 		}
 	} catch (err) {
 		// WORKFLOW.create was never called -> confirmed unstarted, safe to refund unshared reservation
-		await refundGenerationQuota(env, {
+		if (!requestKey) await refundGenerationQuota(env, {
 			address: ownerAddress,
 			reservationId: instanceId,
 			dayKey: reserveResult.dayKey,
 			reason: 'do_seed_failed',
 			options: { onlyIfUnshared: true },
 		}).catch(() => {})
+		if (!requestKey) await db.prepare('DELETE FROM PendingSmols WHERE id = ?').bind(instanceId).run().catch(() => {})
 		throw err
 	}
 
@@ -687,17 +743,19 @@ async function createSmolGeneration(
 
 				if (state === 'active' || state === 'complete') {
 					console.log('Workflow started (reconciled after create error)', { instanceId, status: state })
-					return c.text(instanceId)
+					return accepted()
 				}
 
 				if (state === 'missing') {
-					await refundGenerationQuota(env, {
+					if (!requestKey) await refundGenerationQuota(env, {
 						address: ownerAddress,
 						reservationId: instanceId,
 						dayKey: reserveResult.dayKey,
 						reason: 'workflow_create_confirmed_missing',
 						options: { onlyIfUnshared: true },
 					}).catch(() => {})
+					if (requestKey) throw new HTTPException(503, { message: 'Generation could not start; retry with the same Idempotency-Key' })
+					await updatePendingSmol(db, instanceId, { status: 'failed' }).catch(() => {})
 					throw err
 				}
 
@@ -724,7 +782,26 @@ async function createSmolGeneration(
 	}
 	console.log('Workflow started', { instanceId, status: wfStatusText })
 
-	return c.text(instanceId)
+	return accepted()
+}
+
+function readGenerationReceipt(db: D1Database, owner: string, key: string) {
+	return db.prepare('SELECT smol_id, status, request_digest FROM GenerationReceipts WHERE owner = ? AND request_key = ?')
+		.bind(owner, key).first<{ smol_id: string; status: string; request_digest: string }>()
+}
+
+export async function getGenerationReceipt(c: Context<HonoEnv, '/generations/:key'>) {
+	const receipt = await readGenerationReceipt(c.env.SMOL_D1, c.get('jwtPayload')!.sub, c.req.param('key'))
+	if (!receipt) return c.json({ error: 'Generation request not found' }, 404)
+	return c.json({ smolId: receipt.smol_id, status: receipt.status })
+}
+
+export async function createNativeGeneration(c: Context<HonoEnv>) {
+	const key = c.req.header('Idempotency-Key')
+	if (!key || !/^[a-zA-Z0-9_.:-]{1,128}$/.test(key)) {
+		throw new HTTPException(400, { message: 'Missing or invalid Idempotency-Key' })
+	}
+	return createSmolGeneration(c, c.get('jwtPayload')!.sub, await readJsonBody(c), key)
 }
 
 // Create new smol
@@ -768,7 +845,7 @@ smols.post('/admin/generate', privateNoStore, requireAdmin, async (c) => {
 // Retry smol creation (caller-independent for empty-body retries; protects published smols and
 // carries attempt state across the retry chain). A provider override can buy a paid call on the
 // creator's quota, so it requires the owner's session.
-smols.post('/retry/:id', optionalAuth, async (c) => {
+export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 	const { env, req } = c
 	const id = req.param('id')
 
@@ -806,6 +883,9 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 	}
 
 	if (publishedRow) {
+		if (c.get('native') && callerSub !== publishedRow.Address) {
+			throw new HTTPException(404, { message: 'Smol not found' })
+		}
 		if (overrideProvider) {
 			throw new HTTPException(409, { message: 'Published smols cannot be retried with a different provider' })
 		}
@@ -819,6 +899,12 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 		}
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
+
+	if (c.get('native') && callerSub !== initialLoad.steps.payload.address) {
+		throw new HTTPException(404, { message: 'Smol not found' })
+	}
+	await assertActiveAccount(env.SMOL_D1, initialLoad.steps.payload.address)
+	if (await isModerated(env.SMOL_D1, id)) throw new HTTPException(404, { message: 'Smol not found' })
 
 	if (overrideProvider && callerSub !== initialLoad.steps.payload.address) {
 		throw new HTTPException(403, { message: 'Only the creator can retry with a different provider' })
@@ -1213,6 +1299,7 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 			? admissionPlan.targetProvider
 			: resolveRetryTargetProvider(retrySteps, overrideProvider)
 
+		await insertPendingSmol(env.SMOL_D1, targetInstanceId, ownerAddress, retryTargetProvider).run()
 		if (!reusesExistingAttempt) {
 			// Fresh paid call will be made -> enforce creator quota BEFORE seeding DO & creating workflow!
 			// If denied (429), targetInstanceId remains empty so future retries can recover cleanly.
@@ -1229,6 +1316,7 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 
 			if (!reserveResult.ok) {
 				if (reserveResult.code === 'quota_exceeded') {
+					await updatePendingSmol(env.SMOL_D1, targetInstanceId, { status: 'failed' })
 					return buildQuotaExceededResponse(reserveResult.payload)
 				}
 				throw new HTTPException(409, {
@@ -1409,6 +1497,7 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 
 			if (!reserveResult.ok) {
 				if (reserveResult.code === 'quota_exceeded') {
+					await updatePendingSmol(env.SMOL_D1, targetInstanceId, { status: 'failed' })
 					return buildQuotaExceededResponse(reserveResult.payload)
 				}
 				throw new HTTPException(409, {
@@ -1441,6 +1530,14 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 		quota_reuse_only: quotaReuseOnly,
 	}
 
+	async function acceptedRetry() {
+		await env.SMOL_D1.prepare(`
+			UPDATE PendingSmols SET superseded_by = ?, updated_at = ?
+			WHERE id = ? AND address = ?
+		`).bind(targetInstanceId, new Date().toISOString(), effectiveRetryId, ownerAddress).run()
+		return c.text(targetInstanceId)
+	}
+
 	let createdInstance: WorkflowInstance | null = null
 	try {
 		createdInstance = await env.WORKFLOW.create({
@@ -1465,7 +1562,7 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 
 				if (state === 'active' || state === 'complete') {
 					console.log('Workflow restarted (reconciled after create error)', { instanceId: targetInstanceId, status: state })
-					return c.text(targetInstanceId)
+					return acceptedRetry()
 				}
 
 				if (state !== 'missing') {
@@ -1505,15 +1602,16 @@ smols.post('/retry/:id', optionalAuth, async (c) => {
 
 	console.log('Workflow restarted', { instanceId: targetInstanceId, status: wfStatusValue })
 
-	return c.text(targetInstanceId)
-})
+	return acceptedRetry()
+}
+smols.post('/retry/:id', optionalAuth, retrySmol)
 
 function isMintedSmolRecord(record: { Mint_Token?: string | null; Mint_Amm?: string | null }): boolean {
 	return Boolean(record.Mint_Token?.trim() || record.Mint_Amm?.trim())
 }
 
 // Toggle public/private
-smols.put('/:id', parseAuth, async (c) => {
+export async function toggleSmol(c: Context<HonoEnv, '/:id'>) {
 	const { env, req } = c
 	const id = req.param('id')
 	const payload = c.get('jwtPayload')!
@@ -1607,10 +1705,11 @@ smols.put('/:id', parseAuth, async (c) => {
 	)
 
 	return c.body(null, 204)
-})
+}
+smols.put('/:id', parseAuth, toggleSmol)
 
 // Swap songs (guarded against empty/NULL Song_2 for 1-track Smols)
-smols.put('/:smol_id/:song_id', parseAuth, async (c) => {
+export async function swapSmol(c: Context<HonoEnv, '/:smol_id/:song_id'>) {
 	const { env, req } = c
 	const smol_id = req.param('smol_id')
 	const song_id = req.param('song_id')?.trim()
@@ -1651,9 +1750,10 @@ smols.put('/:smol_id/:song_id', parseAuth, async (c) => {
 	)
 
 	return c.body(null, 204)
-})
+}
+smols.put('/:smol_id/:song_id', parseAuth, swapSmol)
 
-interface DeletableSmol {
+export interface DeletableSmol {
 	Id: string
 	Address: string
 	Public: number
@@ -1691,17 +1791,18 @@ async function deleteSmolGuarded(env: Env, smol: DeletableSmol, extraGuard = '',
 	const guard = `Id = ?1 AND Mint_Token IS NULL AND Mint_Amm IS NULL${extraGuard} AND NOT EXISTS (SELECT 1 FROM MintBatchStatus
 		WHERE Phase IN ('existing', 'queued', 'submitting', 'submitted', 'confirmed') AND instr(Ids, '"' || substr(?1, 1, 12)) > 0)`
 	const statement = (sql: string) => env.SMOL_D1.prepare(sql).bind(smol.Id, ...extraBindings)
-	const [playlistTags, steps] = await Promise.all([
-		getPlaylistTitlesForSmol(env, smol.Id).then(playlistCacheTags),
-		env.SMOL_KV.get<WorkflowSteps>(smol.Id, 'json').catch(() => null),
-	])
+	const playlistTags = await getPlaylistTitlesForSmol(env, smol.Id).then(playlistCacheTags)
 	const results = await env.SMOL_D1.batch([
 		statement(`DELETE FROM Likes WHERE Id = ?1 AND EXISTS (SELECT 1 FROM Smols WHERE ${guard})`),
 		statement(`DELETE FROM Playlists WHERE Id = ?1 AND EXISTS (SELECT 1 FROM Smols WHERE ${guard})`),
 		statement(`DELETE FROM Smols WHERE ${guard}`),
 	])
 	if (results[2].meta.changes === 0) return null
+	return [...await cleanDeletedSmol(env, smol), ...playlistTags]
+}
 
+export async function cleanDeletedSmol(env: Env, smol: DeletableSmol) {
+	const steps = await env.SMOL_KV.get<WorkflowSteps>(smol.Id, 'json').catch(() => null)
 	const musicIds = [...new Set([smol.Song_1, smol.Song_2, ...(steps?.songs ?? []).map((song) => song?.music_id)]
 		.filter((musicId): musicId is string => typeof musicId === 'string' && musicId.length > 0))]
 	const cleanup = await Promise.allSettled([
@@ -1728,7 +1829,6 @@ async function deleteSmolGuarded(env: Env, smol: DeletableSmol, extraGuard = '',
 		`smol:${smol.Id}:anonymous`,
 		`smol:${smol.Id}:media`,
 		...musicIds.map((musicId) => `song:${musicId}:media`),
-		...playlistTags,
 	]
 }
 
@@ -1767,7 +1867,7 @@ smols.delete('/admin/bulk', requireAdmin, async (c) => {
 })
 
 // Delete smol (owner only; minted songs and songs with an unresolved mint are 409)
-smols.delete('/:id', parseAuth, async (c) => {
+export async function deleteSmol(c: Context<HonoEnv, '/:id'>) {
 	const { env } = c
 	const id = c.req.param('id')
 	const sub = c.get('jwtPayload')!.sub
@@ -1791,6 +1891,7 @@ smols.delete('/:id', parseAuth, async (c) => {
 
 	runBackground(c, purgeCacheByTags(tags))
 	return c.body(null, 204)
-})
+}
+smols.delete('/:id', parseAuth, deleteSmol)
 
 export default smols

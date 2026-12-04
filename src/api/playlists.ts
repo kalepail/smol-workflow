@@ -1,7 +1,8 @@
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import type { HonoEnv } from '../types'
 import { parsePaginationParams, buildCursorWhereClause, paginate } from '../utils/pagination'
 import { playlistCacheTag } from '../utils/cache-tags'
+import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { publicCache } from '../utils/public-cache'
 
 const playlists = new Hono<HonoEnv>()
@@ -24,19 +25,20 @@ interface Smol {
 	Public: number
 }
 
-playlists.get('/:title', publicCache, async (c) => {
+export async function getPlaylist(c: Context<HonoEnv, '/:title'>) {
 	const { env, req } = c
 	const playlistTitle = c.req.param('title')
 	const { limit, cursor } = parsePaginationParams(new URL(req.url))
 
-	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, 'p.Title = ? AND +s.Public = 1', 's.')
+	const filter = catalogFilter('s', catalogViewer(c))
+	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `p.Title = ? AND +s.Public = 1 AND ${filter.sql}`, 's.')
 	const { results } = await env.SMOL_D1.prepare(`
 		SELECT s.Id, s.Title, s.Song_1, s.Address, s.Plays, s.Views, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public
 		FROM Playlists p CROSS JOIN Smols s ON s.Id = p.Id
 		WHERE ${where}
 		ORDER BY s.Created_At DESC, s.Id DESC
 		LIMIT ?
-	`).bind(playlistTitle, ...cursorBindings, limit + 1).all<Smol>()
+	`).bind(playlistTitle, ...filter.bindings, ...cursorBindings, limit + 1).all<Smol>()
 	const { items: smolsFromDb, pagination } = paginate(results, limit)
 
 	const addresses = [...new Set(smolsFromDb.map((smol) => smol.Address))].filter(Boolean)
@@ -52,6 +54,7 @@ playlists.get('/:title', publicCache, async (c) => {
 	const response = c.json({ smols: smolsFromDb, users, pagination })
 	response.headers.append('Cache-Tag', await playlistCacheTag(playlistTitle))
 	return response
-})
+}
+playlists.get('/:title', publicCache, getPlaylist)
 
 export default playlists

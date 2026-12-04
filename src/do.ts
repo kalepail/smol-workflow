@@ -153,6 +153,12 @@ export class SmolDurableObject extends DurableObject<Env> {
 		};
 	}
 
+	async seedGenerationIfEmpty(entries: Record<string, unknown>) {
+		await this.ctx.storage.transaction(async (txn) => {
+			if (!await txn.get('payload')) await txn.put(entries);
+		});
+	}
+
 	async getStep<T = unknown>(step: string): Promise<T | undefined> {
 		return await this.ctx.storage.get<T>(step);
 	}

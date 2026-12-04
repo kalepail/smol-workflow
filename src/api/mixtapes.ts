@@ -1,3 +1,4 @@
+import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { Hono, type Context, type Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv, SmolKVData } from '../types'
@@ -177,7 +178,7 @@ function requireOwnerSub(c: Context<HonoEnv>): string {
 // D1 access
 // ---------------------------------------------------------------------------
 
-async function loadPublicSmolRows(env: Env, ids: string[], includeTags = false): Promise<Map<string, MixtapeSmolRow>> {
+async function loadPublicSmolRows(env: Env, ids: string[], includeTags = false, viewer?: string): Promise<Map<string, MixtapeSmolRow>> {
 	const uniqueIds = [...new Set(ids)].filter(Boolean)
 	const rows = new Map<string, MixtapeSmolRow>()
 	const batches: string[][] = []
@@ -188,12 +189,13 @@ async function loadPublicSmolRows(env: Env, ids: string[], includeTags = false):
 
 	const results = await Promise.all(batches.map((batch) => {
 		const placeholders = batch.map(() => '?').join(',')
+		const filter = catalogFilter('Smols', viewer)
 		return env.SMOL_D1.prepare(`
 				SELECT Id, Title, "Address" as Address, Mint_Token, Mint_Amm, Song_1, Public, ${includeTags ? 'Tags' : 'NULL AS Tags'}
 				FROM Smols
-				WHERE Id IN (${placeholders}) AND +Public = 1
+				WHERE Id IN (${placeholders}) AND +Public = 1 AND ${filter.sql}
 			`)
-			.bind(...batch)
+			.bind(...batch, ...filter.bindings)
 			.all<MixtapeSmolRow>()
 	}))
 
@@ -717,16 +719,18 @@ mixtapes.use('*', async (c, next) => (c.req.method === 'GET' || c.req.method ===
 
 // Public listing: only non-deleted, Tier-1-public mixtapes, re-derived from live Smols.Public on
 // every (cache-miss) request so legacy/unclassified rows or songs made private never leak.
-mixtapes.get('/', publicCache(), async (c) => {
+export async function getMixtapes(c: Context<HonoEnv, '/'>) {
 	const { env } = c
+	const viewer = catalogViewer(c)
+	const filter = catalogFilter('Mixtapes', viewer)
 
 	const { results } = await env.SMOL_D1.prepare(`
 		${MIXTAPE_SELECT}
-		WHERE Deleted_At IS NULL AND Visibility != 'deleted'
+		WHERE Deleted_At IS NULL AND Visibility != 'deleted' AND ${filter.sql}
 		ORDER BY Created_At DESC, Id DESC
-	`).all<MixtapeRow>()
+	`).bind(...filter.bindings).all<MixtapeRow>()
 
-	const publicSmols = await loadPublicSmolRows(env, results.flatMap((row) => parseStoredSmolIds(row.Smols)))
+	const publicSmols = await loadPublicSmolRows(env, results.flatMap((row) => parseStoredSmolIds(row.Smols)), false, viewer)
 	const { decisions } = await deriveDecisions(results, publicSmols)
 
 	const list = results
@@ -745,19 +749,21 @@ mixtapes.get('/', publicCache(), async (c) => {
 	const response = c.json(list)
 	response.headers.append('Cache-Tag', 'mixtapes')
 	return response
-})
+}
+mixtapes.get('/', publicCache(), getMixtapes)
 
 // Owner listing: every non-deleted mixtape of the caller, including hidden ones, with coaching.
-mixtapes.get('/mine', parseAuth, async (c) => {
+export async function getMyMixtapes(c: Context<HonoEnv, '/mine'>) {
 	const sub = requireOwnerSub(c)
 	const rows = await loadOwnerRows(c.env, sub)
-	const publicSmols = await loadPublicSmolRows(c.env, rows.flatMap((row) => parseStoredSmolIds(row.Smols)))
+	const publicSmols = await loadPublicSmolRows(c.env, rows.flatMap((row) => parseStoredSmolIds(row.Smols)), false, catalogViewer(c))
 	const { decisions } = await deriveDecisions(rows, publicSmols)
 	return privateJson(c, rows.map((row) => ownerView(row, decisions.get(row.Id), publicSmols)))
-})
+}
+mixtapes.get('/mine', parseAuth, getMyMixtapes)
 
 // Pre-publish / pre-edit preview. Tier 1 ONLY: zero inference, zero writes, zero purges.
-mixtapes.post('/check-uniqueness', parseAuth, async (c) => {
+export async function checkMixtapeUniqueness(c: Context<HonoEnv, '/check-uniqueness'>) {
 	const sub = requireOwnerSub(c)
 	const body = await readJsonBody(c)
 	const editId = body.id === undefined || body.id === null ? null : String(body.id)
@@ -831,7 +837,8 @@ mixtapes.post('/check-uniqueness', parseAuth, async (c) => {
 		borderlineMixtape: borderlinePeer ? { id: borderlinePeer.id, title: borderlinePeer.title } : null,
 		impacts,
 	})
-})
+}
+mixtapes.post('/check-uniqueness', parseAuth, checkMixtapeUniqueness)
 
 const REPLAY_POLL_MS = 40
 const REPLAY_WAIT_MS = 2000
@@ -946,7 +953,7 @@ function createPending(c: Context<HonoEnv>) {
 }
 
 // Create new mixtape
-mixtapes.post('/', parseAuth, async (c) => {
+export async function createMixtape(c: Context<HonoEnv, '/'>) {
 	const { env } = c
 	const sub = requireOwnerSub(c)
 	const body = await readJsonBody(c)
@@ -1077,7 +1084,8 @@ mixtapes.post('/', parseAuth, async (c) => {
 		return privateJson(c, { ...writeReceipt(row, decision), deduplicated: true })
 	}
 	return createConflict(c, conflictId)
-})
+}
+mixtapes.post('/', parseAuth, createMixtape)
 
 /** Terminal live target of a merged mixtape. Cycle-safe, no hop limit (writes flatten aliases). */
 async function resolveMergeTarget(env: Env, row: MixtapeRow): Promise<MixtapeRow | null> {
@@ -1101,11 +1109,14 @@ function parseSmolTags(raw: string): string[] {
 }
 
 // Get single mixtape by ID. Public or owner-hidden rows are playable unlisted links (200).
-mixtapes.get('/:id', publicCache(), async (c) => {
+export async function getMixtape(c: Context<HonoEnv, '/:id'>) {
 	const { env } = c
 	const id = c.req.param('id')
 
-	const mixtapeRow = await loadMixtapeRow(env, id)
+	const viewer = catalogViewer(c)
+	const filter = catalogFilter('Mixtapes', viewer)
+	const mixtapeRow = await env.SMOL_D1.prepare(`${MIXTAPE_SELECT} WHERE Id = ? AND ${filter.sql}`)
+		.bind(id, ...filter.bindings).first<MixtapeRow>()
 	if (!mixtapeRow) {
 		return c.json({ error: 'Mixtape not found' }, 404)
 	}
@@ -1113,7 +1124,8 @@ mixtapes.get('/:id', publicCache(), async (c) => {
 	if (mixtapeRow.Deleted_At || mixtapeRow.Visibility === 'deleted') {
 		if (mixtapeRow.Hidden_Reason === 'merged') {
 			const target = await resolveMergeTarget(env, mixtapeRow)
-			if (target) {
+			if (target && await env.SMOL_D1.prepare(`SELECT 1 FROM Mixtapes WHERE Id = ? AND ${filter.sql}`)
+				.bind(target.Id, ...filter.bindings).first()) {
 				return c.json({ error: 'This mixtape was merged into another mixtape', code: 'mixtape_merged', mergedInto: target.Id }, 404)
 			}
 		}
@@ -1121,7 +1133,7 @@ mixtapes.get('/:id', publicCache(), async (c) => {
 	}
 
 	const cohortRows = await loadOwnerRows(env, mixtapeRow.Address)
-	const publicSmolRows = await loadPublicSmolRows(env, cohortRows.flatMap((row) => parseStoredSmolIds(row.Smols)), true)
+	const publicSmolRows = await loadPublicSmolRows(env, cohortRows.flatMap((row) => parseStoredSmolIds(row.Smols)), true, viewer)
 	const { decisions } = await deriveDecisions(cohortRows, publicSmolRows)
 	const decision = decisions.get(id)
 	const smolRows = parseStoredSmolIds(mixtapeRow.Smols)
@@ -1181,7 +1193,8 @@ mixtapes.get('/:id', publicCache(), async (c) => {
 	}
 
 	return response
-})
+}
+mixtapes.get('/:id', publicCache(), getMixtape)
 
 // Edit (PUT = full replace of title/desc/smols; PATCH = any subset). Owner-only.
 async function updateMixtape(c: Context<HonoEnv>, mode: 'put' | 'patch') {
@@ -1233,11 +1246,13 @@ async function updateMixtape(c: Context<HonoEnv>, mode: 'put' | 'patch') {
 	})
 }
 
-mixtapes.put('/:id', parseAuth, (c) => updateMixtape(c, 'put'))
-mixtapes.patch('/:id', parseAuth, (c) => updateMixtape(c, 'patch'))
+export const putMixtape = (c: Context<HonoEnv, '/:id'>) => updateMixtape(c, 'put')
+export const patchMixtape = (c: Context<HonoEnv, '/:id'>) => updateMixtape(c, 'patch')
+mixtapes.put('/:id', parseAuth, putMixtape)
+mixtapes.patch('/:id', parseAuth, patchMixtape)
 
 // Soft delete (undoable). Only the playlist record changes; songs and tokens are untouched.
-mixtapes.delete('/:id', parseAuth, async (c) => {
+export async function deleteMixtape(c: Context<HonoEnv, '/:id'>) {
 	const { env } = c
 	const sub = requireOwnerSub(c)
 	const id = c.req.param('id')
@@ -1271,10 +1286,11 @@ mixtapes.delete('/:id', parseAuth, async (c) => {
 		cohort.changedIds.forEach((changed) => purgeIds.add(changed))
 		return privateJson(c, { id, deleted: true, undoable: true })
 	})
-})
+}
+mixtapes.delete('/:id', parseAuth, deleteMixtape)
 
 // Undo a soft delete (merged sources cannot be restored; their songs already live in the target).
-mixtapes.post('/:id/restore', parseAuth, async (c) => {
+export async function restoreMixtape(c: Context<HonoEnv, '/:id/restore'>) {
 	const { env } = c
 	const sub = requireOwnerSub(c)
 	const id = c.req.param('id')
@@ -1309,11 +1325,12 @@ mixtapes.post('/:id/restore', parseAuth, async (c) => {
 		if (!result) return concurrentDelete(c, id, 'Mixtape was deleted concurrently after restore')
 		return privateJson(c, { ...writeReceipt(result.row, result.decision), restored: true, mixtape: result.view })
 	})
-})
+}
+mixtapes.post('/:id/restore', parseAuth, restoreMixtape)
 
 // Merge source (:id) into targetId. Owner of BOTH. Appends the source's songs that the target
 // doesn't have (source order), then soft-deletes the source as 'merged' → target.
-mixtapes.post('/:id/merge', parseAuth, async (c) => {
+export async function mergeMixtape(c: Context<HonoEnv, '/:id/merge'>) {
 	const { env } = c
 	const sub = requireOwnerSub(c)
 	const sourceId = c.req.param('id')
@@ -1404,6 +1421,7 @@ mixtapes.post('/:id/merge', parseAuth, async (c) => {
 			...(result ? {} : { targetDeletedConcurrently: true }),
 		})
 	})
-})
+}
+mixtapes.post('/:id/merge', parseAuth, mergeMixtape)
 
 export default mixtapes

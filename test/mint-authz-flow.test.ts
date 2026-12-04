@@ -1116,12 +1116,12 @@ test('admission: a mixed batch (posted ids include already-minted public songs; 
 	const extra = mainnetSingle.tracks[0]
 	h.track(extra.id, { creator: extra.creator, pair: deriveMintPair(extra.id)! })
 
-	// A carrier salt that was not posted is refused before any D1 read.
+	// A carrier salt that was not posted is refused before reading any mint data.
 	const before = h.stats.statements.length
 	const unposted = await h.send('/mint', { xdr: mainnetBatch2.xdr, ids: [a, extra.id] }, FE_MINTER)
 	assert.equal(unposted.status, 400)
 	assert.deepEqual(await json(unposted), { error: 'mint_tx_rejected', code: 'ids_mismatch' })
-	assert.equal(h.stats.statements.length, before)
+	assert.deepEqual(h.stats.statements.slice(before), ["SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active'"])
 
 	const mixed = await h.send('/mint', { xdr: mainnetBatch2.xdr, ids: [b, extra.id, a] }, FE_MINTER)
 	assert.equal(mixed.status, 202)

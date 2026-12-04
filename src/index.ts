@@ -9,6 +9,9 @@ import type { HonoEnv } from './types'
 
 // Import route modules
 import auth from './api/auth'
+import ios from './api/ios'
+import { moderationAdmin } from './api/ios-safety'
+import { privateNoStore } from './utils/http'
 import smols from './api/smols'
 import likes from './api/likes'
 import playlists from './api/playlists'
@@ -22,6 +25,7 @@ import quota, { quotaAdmin } from './api/quota'
 import plays from './api/plays'
 import { processSearchQueue, processSearchDLQ, runSearchBackfillCron } from './utils/search'
 import { allowedCorsOrigin } from './utils/cors'
+import { pruneAuthRecords } from './utils/auth-prune'
 import { pruneExpiredMintBatchStatus } from './utils/mint-status-prune'
 
 export const app = new Hono<HonoEnv>()
@@ -40,6 +44,11 @@ app.use('*', async (c, next) => {
 		c.res = undefined // Hono would otherwise merge the old headers back into the replacement
 		c.res = clean
 	}
+})
+
+app.use('/v1/ios/*', privateNoStore, async (c, next) => {
+	if (c.env.NATIVE_API_ENABLED === 'false') return c.json({ error: 'Native API disabled' }, 503)
+	return next()
 })
 
 // Global CORS middleware
@@ -66,7 +75,9 @@ app.route('/search', search)
 app.route('/artists', artists)
 app.route('/quota', quota)
 app.route('/admin', quotaAdmin)
+app.route('/admin', moderationAdmin)
 app.route('/plays', plays)
+app.route('/v1/ios', ios)
 app.route('/', smols)
 
 // 404 handler
@@ -92,6 +103,9 @@ const handler = {
 	},
 	scheduled: (_controller, env, ctx) => {
 		ctx.waitUntil(runSearchBackfillCron(env))
+		ctx.waitUntil(pruneAuthRecords(env.SMOL_D1).catch((error) => {
+			console.warn('Auth record pruning failed:', error instanceof Error ? error.name : 'UnknownError')
+		}))
 		ctx.waitUntil(pruneExpiredMintBatchStatus(env).catch((error) => {
 			console.warn('Mint status pruning failed:', error instanceof Error ? error.name : 'UnknownError')
 		}))

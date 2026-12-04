@@ -4,6 +4,8 @@ export type Bindings = Env
 
 export type Variables = {
 	jwtPayload?: JWTPayload
+	nativeSession?: { sid: string; address: string; keyId: string; username: string; expiresAt: string }
+	native?: boolean
 }
 
 export type JWTPayload = {

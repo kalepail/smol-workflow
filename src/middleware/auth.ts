@@ -3,10 +3,14 @@ import { verify } from 'hono/jwt'
 import { getCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
+import { assertActiveAccount } from '../utils/account-status'
+import { NATIVE_AUDIENCE } from './native-auth'
 
 async function verifyJwtOrThrow(token: string, secret: string) {
 	try {
-		return await verify(token, secret, 'HS256')
+		const payload = await verify(token, secret, 'HS256')
+		if (payload.aud === NATIVE_AUDIENCE) throw new Error('Invalid token audience')
+		return payload
 	} catch {
 		throw new HTTPException(401, { message: 'Invalid token' })
 	}
@@ -66,7 +70,8 @@ export async function requireAdmin(c: Context<HonoEnv, string>, next: Next) {
 	}
 
 	const signingSecret = c.env.SECRET?.trim()
-	if (signingSecret && (await timingSafeSecretEqual(expectedSecret, signingSecret))) {
+	if ((signingSecret && await timingSafeSecretEqual(expectedSecret, signingSecret))
+		|| (c.env.NATIVE_JWT_SECRET && await timingSafeSecretEqual(expectedSecret, c.env.NATIVE_JWT_SECRET.trim()))) {
 		throw new HTTPException(404, { message: 'Not Found' })
 	}
 
@@ -104,6 +109,8 @@ export async function parseAuth(c: Context<HonoEnv, string>, next: Next) {
 		}
 	}
 
+	const sub = c.get('jwtPayload')?.sub
+	if (sub) await assertActiveAccount(c.env.SMOL_D1, sub)
 	return next()
 }
 
@@ -120,9 +127,13 @@ export async function optionalAuth(c: Context<HonoEnv, string>, next: Next) {
 
 	if (token) {
 		try {
-			c.set('jwtPayload', await verify(token, c.env.SECRET, 'HS256'))
-		} catch {
-			/* ignore invalid */
+			const payload = await verifyJwtOrThrow(token, c.env.SECRET)
+			if (typeof payload.sub === 'string' && payload.sub) {
+				await assertActiveAccount(c.env.SMOL_D1, payload.sub)
+				c.set('jwtPayload', payload)
+			}
+		} catch (error) {
+			if (!(error instanceof HTTPException)) throw error
 		}
 	}
 

@@ -179,10 +179,12 @@ function createEnv(options: { flushedDurableObject?: boolean; coverPng?: Uint8Ar
 				bind: (...args: unknown[]) => ({
 					run: async () => {
 						calls.d1.push({ sql, args })
+						return { meta: { changes: 1 } }
 					},
 					first: async () => null,
 				}),
 			}),
+			batch: (statements: { run(): Promise<unknown> }[]) => Promise.all(statements.map((statement) => statement.run())),
 		},
 		SMOL_BUCKET: {
 			head: async (key: string) => ({

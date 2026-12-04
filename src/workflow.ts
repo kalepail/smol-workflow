@@ -1,3 +1,6 @@
+import { assertActiveAccount } from './utils/account-status'
+import { markGenerationFailed, updatePendingSmol } from './utils/pending-smols'
+import { isModerated } from './utils/moderation'
 import { WorkflowEntrypoint, WorkflowStep, WorkflowEvent, WorkflowStepConfig } from 'cloudflare:workers';
 import type { SmolDurableObject } from './do';
 import { pixellab } from './ai/pixellab';
@@ -104,7 +107,7 @@ async function readPredecessorCover(env: Env, retryId: string): Promise<string |
 	return Buffer.from(await object.arrayBuffer()).toString('base64');
 }
 
-async function persistSmolAndPlaylistD1(params: {
+export async function persistSmolAndPlaylistD1(params: {
 	env: Env;
 	id: string;
 	title: string;
@@ -133,32 +136,41 @@ async function persistSmolAndPlaylistD1(params: {
 		playlist,
 	} = params;
 
-	const runStatements = async (statements: D1PreparedStatement[]) => {
-		if (typeof env.SMOL_D1.batch === 'function' && statements.length > 1) {
-			await env.SMOL_D1.batch(statements);
-			return;
-		}
-		for (const stmt of statements) {
-			await stmt.run();
-		}
-	};
-
-	const playlistStmt = playlist
-		? env.SMOL_D1.prepare(`INSERT OR IGNORE INTO Playlists (Id, Title) VALUES (?1, ?2)`).bind(id, playlist)
-		: null;
-
-	// Replay can encounter a row published by the prior worker, so fill only missing tags.
-	const insert = env.SMOL_D1.prepare(`
+	const db = env.SMOL_D1;
+	const statements = [db.prepare(`
 		INSERT INTO Smols (Id, Title, Song_1, Song_2, Address, Public, Instrumental,
 			Requested_Provider, Actual_Provider, Tags)
-		VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-		ON CONFLICT (Id) DO UPDATE SET Tags = excluded.Tags WHERE Smols.Tags IS NULL
-	`).bind(id, title, song1, song2, address, isSearchPublic, isInstrumental, requestedProvider, actualProvider, JSON.stringify(tags));
-	await runStatements(playlistStmt ? [insert, playlistStmt] : [insert]);
+		SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+		WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?5 AND status <> 'active')
+			AND NOT EXISTS (SELECT 1 FROM ContentModeration WHERE target_id = ?1 AND status IN ('held', 'removed'))
+		ON CONFLICT (Id) DO UPDATE SET Tags = COALESCE(Smols.Tags, excluded.Tags)
+	`).bind(id, title, song1, song2, address, isSearchPublic, isInstrumental, requestedProvider, actualProvider, JSON.stringify(tags))];
+	if (playlist) {
+		statements.push(db.prepare(`
+			INSERT OR IGNORE INTO Playlists (Id, Title)
+			SELECT ?1, ?2 WHERE changes() > 0
+		`).bind(id, playlist));
+	}
+	statements.push(
+		db.prepare("UPDATE GenerationReceipts SET status = 'published' WHERE smol_id = ?1 AND EXISTS (SELECT 1 FROM Smols WHERE Id = ?1)").bind(id),
+		db.prepare('DELETE FROM PendingSmols WHERE id = ?1 AND EXISTS (SELECT 1 FROM Smols WHERE Id = ?1)').bind(id),
+	);
+	const [published] = await db.batch(statements);
+	if (!published.meta.changes) throw new NonRetryableError('Generation publication blocked');
 }
 
 export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 	async run(event: WorkflowEvent<WorkflowParams>, step: WorkflowStep) {
+		try {
+			return await this.runGeneration(event, step);
+		} catch (error) {
+			await step.do('record failed generation', config, () => markGenerationFailed(this.env.SMOL_D1, event.instanceId))
+				.catch(() => console.warn('Could not record generation failure', event.instanceId));
+			throw error;
+		}
+	}
+
+	private async runGeneration(event: WorkflowEvent<WorkflowParams>, step: WorkflowStep) {
 		let retry_steps: WorkflowSteps | undefined;
 		const initialPayload = event.payload;
 		let payload: WorkflowParams = { ...initialPayload };
@@ -267,20 +279,6 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 			provider: requested_provider,
 		};
 
-		await step.do('save payload', config, async () => {
-			await stub.saveStep('payload', persistedPayload);
-			const doStub = stub as unknown as {
-				saveSteps?: (entries: Record<string, unknown>) => Promise<void>;
-			};
-			if ((quota_reservation_id || quota_day_key || quota_provider) && typeof doStub.saveSteps === 'function') {
-				await doStub.saveSteps({
-					...(quota_reservation_id ? { quota_reservation_id } : {}),
-					...(quota_day_key ? { quota_day_key } : {}),
-					...(quota_provider ? { quota_provider } : {}),
-				});
-			}
-		});
-
 		let image_base64: string;
 		let description: string;
 		let lyrics: AiSongGeneratorLyrics;
@@ -303,6 +301,22 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 		};
 
 		try {
+			await step.do('save payload', config, async () => {
+				await assertActiveAccount(this.env.SMOL_D1, address);
+				await updatePendingSmol(this.env.SMOL_D1, event.instanceId, { status: 'running' });
+				await stub.saveStep('payload', persistedPayload);
+				const doStub = stub as unknown as {
+					saveSteps?: (entries: Record<string, unknown>) => Promise<void>;
+				};
+				if ((quota_reservation_id || quota_day_key || quota_provider) && typeof doStub.saveSteps === 'function') {
+					await doStub.saveSteps({
+						...(quota_reservation_id ? { quota_reservation_id } : {}),
+						...(quota_day_key ? { quota_day_key } : {}),
+						...(quota_provider ? { quota_provider } : {}),
+					});
+				}
+			});
+
 			// =====================================================================
 			// STEP 2: Generate image (or reuse from retry)
 			// =====================================================================
@@ -379,7 +393,10 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 				ms: imageMs,
 			}));
 
-			await step.do('save generated image', config, () => stub.saveStep('image_base64', image_base64));
+			await step.do('save generated image', config, async () => {
+				await stub.saveStep('image_base64', image_base64);
+				await updatePendingSmol(this.env.SMOL_D1, event.instanceId, { image: true });
+			});
 
 			// =====================================================================
 			// STEP 3: Describe image (or reuse from retry)
@@ -540,6 +557,7 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 
 			await step.do('save generated lyrics', config, async () => {
 				await stub.saveStep('lyrics', lyrics);
+				await updatePendingSmol(this.env.SMOL_D1, event.instanceId, { title: lyrics.title });
 				await persistPipelineMeta();
 			});
 
@@ -580,6 +598,8 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 			await step.do('save nsfw check', config, async () => {
 				await stub.saveStep('nsfw', nsfw);
 				await persistPipelineMeta();
+				await assertActiveAccount(this.env.SMOL_D1, address);
+				if (await isModerated(this.env.SMOL_D1, event.instanceId)) throw new NonRetryableError('Generation blocked by moderation');
 			});
 		} catch (err) {
 			// Refund a fresh reservation ONLY if a pre-music step failed permanently before
@@ -666,6 +686,8 @@ export class Workflow extends WorkflowEntrypoint<Env, WorkflowParams> {
 		// Preserves any newer existing search revision on step replay.
 		// =====================================================================
 		await step.do('publish smol', config, async () => {
+			await assertActiveAccount(this.env.SMOL_D1, address);
+			if (await isModerated(this.env.SMOL_D1, event.instanceId)) throw new NonRetryableError('Generation publication blocked');
 			const song1 = songs[0].music_id;
 			const song2 = songs.length > 1 && songs[1]?.music_id ? songs[1].music_id : null;
 

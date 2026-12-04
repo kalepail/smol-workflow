@@ -282,7 +282,7 @@ test('chain snapshot checks live mixtape visibility, hides private members and r
 	db.close()
 })
 
-test('mint status routes before /:id, scopes batches to the submitter and polls with one D1 read', async () => {
+test('mint status routes before /:id, scopes batches to the submitter and polls with one catalog read', async () => {
 	const { env, db, send, stats, track } = harness()
 	track(TRACK, { pair: PAIR })
 	track(SECOND)
@@ -314,7 +314,7 @@ test('mint status routes before /:id, scopes batches to the submitter and polls 
 	assert.deepEqual(batches, [{ workflowId: 'our-batch', phase: 'submitted', txHash: 'a'.repeat(64), ids: [TRACK, SECOND] }])
 	assert.deepEqual(tracks, [{ id: TRACK, sac: PAIR.sac, pool: PAIR.pool }, { id: SECOND, sac: null, pool: null }])
 	assert.deepEqual(lookedUp, ['our-batch'])
-	assert.equal(stats.statements.length, 1)
+	assert.equal(stats.statements.filter((sql) => !sql.includes('FROM AccountStatus')).length, 1)
 	assert.equal(db.prepare('SELECT SUM(Views) AS views FROM Smols').get()?.views, 26)
 
 	const unauth = await send('/mint/status', { ids: [TRACK] })

@@ -1,4 +1,4 @@
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { StrKey } from '@stellar/stellar-sdk/base'
 import type { HonoEnv } from '../types'
@@ -9,7 +9,7 @@ import { clearQuotaOverride, getUserQuotaSnapshot, inspectQuotaOverride, setQuot
 const quota = new Hono<HonoEnv>()
 
 // Authenticated per-user quota status for Classic (aisonggenerator) and ElevenLabs
-quota.get('/', parseAuth, async (c) => {
+export async function getQuota(c: Context<HonoEnv, '/'>) {
 	const payload = c.get('jwtPayload')
 	if (!payload?.sub) {
 		throw new HTTPException(401, { message: 'User authentication required' })
@@ -25,7 +25,8 @@ quota.get('/', parseAuth, async (c) => {
 	const response = c.json(snapshot)
 	response.headers.set('Cache-Control', 'no-store')
 	return response
-})
+}
+quota.get('/', parseAuth, getQuota)
 
 /** Mounted at `/admin`: per-address quota overrides stored in the user's `UserQuotaDO`. */
 export const quotaAdmin = new Hono<HonoEnv>()

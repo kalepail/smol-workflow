@@ -1,0 +1,50 @@
+import type { Context, Next } from 'hono'
+import { HTTPException } from 'hono/http-exception'
+import { verify } from 'hono/jwt'
+import type { HonoEnv, Variables } from '../types'
+
+export const NATIVE_AUDIENCE = 'smol-ios'
+export const NATIVE_ISSUER = 'https://api.smol.xyz'
+export const NATIVE_SESSION_SECONDS = 30 * 24 * 60 * 60
+
+export function nativeSigningKey(env: Env) {
+	const secret = env.NATIVE_JWT_SECRET?.trim()
+	if (secret && secret !== env.SECRET?.trim() && secret !== env.ADMIN_SECRET?.trim()) return secret
+}
+
+export async function requireNativeAuth(c: Context<HonoEnv>, next: Next) {
+	const unauthorized = () => c.json({ error: 'Invalid or missing native session' }, 401)
+	const token = /^Bearer\s+(\S+)$/i.exec(c.req.header('Authorization')?.trim() ?? '')?.[1]
+	const secret = nativeSigningKey(c.env)
+	if (!token || !secret) return unauthorized()
+
+	const claims = await verify(token, secret, 'HS256').catch(() => null)
+	if (!claims || claims.aud !== NATIVE_AUDIENCE || claims.iss !== NATIVE_ISSUER
+		|| typeof claims.sid !== 'string' || typeof claims.sub !== 'string' || typeof claims.exp !== 'number') {
+		return unauthorized()
+	}
+
+	const session = await c.env.SMOL_D1.prepare(`
+		SELECT ns.sid, ns.address, ns.key_id AS keyId, ns.username, ns.expires_at AS expiresAt
+		FROM NativeSessions ns
+		LEFT JOIN AccountStatus a ON a.address = ns.address
+		WHERE ns.sid = ? AND ns.address = ? AND ns.revoked_at IS NULL AND ns.expires_at > ?
+			AND (a.address IS NULL OR a.status = 'active')
+	`).bind(claims.sid, claims.sub, new Date().toISOString()).first<NonNullable<Variables['nativeSession']>>()
+	if (!session) return unauthorized()
+
+	c.set('nativeSession', session)
+	c.set('jwtPayload', { sub: session.address, key: session.keyId, usr: session.username, exp: claims.exp })
+	return next()
+}
+
+export async function optionalNativeAuth(c: Context<HonoEnv>, next: Next) {
+	if (c.req.header('Authorization') === undefined) return next()
+	return requireNativeAuth(c, next)
+}
+
+export function nativeSession(c: Context<HonoEnv>) {
+	const session = c.get('nativeSession')
+	if (!session) throw new HTTPException(401, { message: 'Native session required' })
+	return session
+}

@@ -1,3 +1,4 @@
+import { catalogFilter } from './moderation'
 import { createHash } from 'node:crypto'
 import { HTTPException } from 'hono/http-exception'
 import { buildCursorWhereClause, paginate, type PaginationResponse } from './pagination'
@@ -973,12 +974,13 @@ function buildVectors(
 
 async function loadSmolIndexSource(env: Env, smolId: string): Promise<SmolIndexSource | null> {
 	const d1 = await env.SMOL_D1.prepare(`
-		SELECT Id, Title, Public, Instrumental
+		SELECT Id, Title, Public, Instrumental,
+			CASE WHEN ${catalogFilter('Smols').sql} THEN 0 ELSE 1 END AS moderated
 		FROM Smols
 		WHERE Id = ?1
 	`)
 		.bind(smolId)
-		.first<{ Id: string; Title: string; Public: number; Instrumental: number }>()
+		.first<{ Id: string; Title: string; Public: number; Instrumental: number; moderated?: number }>()
 
 	if (!d1) {
 		return null
@@ -996,7 +998,7 @@ async function loadSmolIndexSource(env: Env, smolId: string): Promise<SmolIndexS
 	return {
 		id: d1.Id,
 		title: d1.Title,
-		public: d1.Public === 1,
+		public: d1.Public === 1 && !d1.moderated,
 		instrumental: d1.Instrumental === 1,
 		prompt: kv.payload?.prompt,
 		description: kv.description,
@@ -1369,7 +1371,8 @@ async function upsertSmolVectorBatch(env: Env, smolIds: string[], attempts: numb
 async function deleteSmolVectors(env: Env, smolId: string, vectorIds: string[] = getVectorIdsForSmol(smolId)): Promise<void> {
 	// A late delete (an old hide, a replayed DLQ record) must never de-index a song that is public now;
 	// making it public queued its own upsert. A D1 error throws, so the message retries.
-	const row = await env.SMOL_D1.prepare('SELECT Public FROM Smols WHERE Id = ?1').bind(smolId).first<{ Public: number }>()
+	const row = await env.SMOL_D1.prepare(`SELECT Public FROM Smols WHERE Id = ?1 AND ${catalogFilter('Smols').sql}`)
+		.bind(smolId).first<{ Public: number }>()
 	if (row?.Public === 1) {
 		logSearchEvent('search_delete_skipped_public', { smolId })
 		return
@@ -1744,18 +1747,19 @@ export function sortCandidates(candidates: Iterable<RankedCandidate>): RankedCan
 	})
 }
 
-async function loadSmolRowsByIds(env: Env, ids: string[]): Promise<Map<string, SmolSearchRow>> {
+async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Promise<Map<string, SmolSearchRow>> {
 	if (!ids.length) {
 		return new Map()
 	}
 
 	const placeholders = ids.map((_, index) => `?${index + 1}`).join(', ')
+	const filter = catalogFilter('Smols', viewer)
 	const rows = await env.SMOL_D1.prepare(`
 		SELECT Id, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public
 		FROM Smols
-		WHERE Id IN (${placeholders})
+		WHERE Id IN (${placeholders}) AND ${filter.sql}
 	`)
-		.bind(...ids)
+		.bind(...ids, ...filter.bindings)
 		.all<SmolSearchRow>()
 
 	return new Map(rows.results.map((row) => [row.Id, row]))
@@ -1863,14 +1867,14 @@ export async function runSearchBackfillCron(env: Env): Promise<SearchBackfillCro
 	return toSearchBackfillCronResult(state)
 }
 
-async function hydrateRankedCandidates(env: Env, ranked: RankedCandidate[], limit: number): Promise<SearchResultItem[]> {
+async function hydrateRankedCandidates(env: Env, ranked: RankedCandidate[], limit: number, viewer?: string): Promise<SearchResultItem[]> {
 	const results: SearchResultItem[] = []
 
 	for (let offset = 0; offset < ranked.length && results.length < limit; offset += SEARCH_HYDRATION_BATCH) {
 		const slice = ranked.slice(offset, offset + SEARCH_HYDRATION_BATCH)
 		const ids = slice.map((candidate) => candidate.smolId)
 		const [rowMap, records] = await Promise.all([
-			loadSmolRowsByIds(env, ids),
+			loadSmolRowsByIds(env, ids, viewer),
 			Promise.all(ids.map(async (id) => [id, await getStoredSmolRecord(env, id)] as const)),
 		])
 		const recordMap = new Map(records)
@@ -2172,6 +2176,7 @@ export async function searchPublicSmols(
 	params: {
 		query: string
 		limit?: number
+		viewer?: string
 		instrumental?: boolean
 	}
 ): Promise<SearchResponse> {
@@ -2187,7 +2192,7 @@ export async function searchPublicSmols(
 
 	const ranked = sortCandidates(fuseMatches(await runQuerySearch(env, query, hints)).values())
 	return {
-		results: await hydrateRankedCandidates(env, ranked, clampSearchLimit(params.limit)),
+		results: await hydrateRankedCandidates(env, ranked, clampSearchLimit(params.limit), params.viewer),
 	}
 }
 
@@ -2197,14 +2202,16 @@ export async function searchSimilarSmols(
 		id: string
 		refine?: string
 		limit?: number
+		viewer?: string
 	}
 ): Promise<SearchResponse> {
+	const filter = catalogFilter('Smols', params.viewer)
 	const source = await env.SMOL_D1.prepare(`
 		SELECT Id, Public
 		FROM Smols
-		WHERE Id = ?1
+		WHERE Id = ? AND ${filter.sql}
 	`)
-		.bind(params.id)
+		.bind(params.id, ...filter.bindings)
 		.first<{ Id: string; Public: number }>()
 
 	if (!source || source.Public !== 1) {
@@ -2229,7 +2236,7 @@ export async function searchSimilarSmols(
 	}
 
 	return {
-		results: await hydrateRankedCandidates(env, sortCandidates(ranked.values()), clampSearchLimit(params.limit)),
+		results: await hydrateRankedCandidates(env, sortCandidates(ranked.values()), clampSearchLimit(params.limit), params.viewer),
 	}
 }
 

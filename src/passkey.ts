@@ -31,6 +31,8 @@ export interface PasskeyVerificationTarget {
 
 export interface PasskeyOriginOptions {
     allowLocalhost?: boolean;
+    expectedChallenge?: string;
+    requireUserVerification?: boolean;
 }
 
 export interface VerifyRegistrationOptions extends PasskeyOriginOptions {
@@ -170,12 +172,11 @@ export async function verifyRegistration(
     try {
         const verification = await verifyRegistrationResponse({
             response,
-            // Use function to validate challenge from response
-            expectedChallenge: isValidChallenge,
+            expectedChallenge: options.expectedChallenge ?? isValidChallenge,
             expectedOrigin,
             expectedRPID,
             requireUserPresence: false,
-            requireUserVerification: false,
+            requireUserVerification: options.requireUserVerification ?? false,
         });
         if (!verification.verified) {
             throw new HTTPException(400, { message: 'Could not verify authentication' });
@@ -331,8 +332,7 @@ export async function verifyAuthentication(
 
         const verification = await verifyAuthenticationResponse({
             response,
-            // Use function to validate challenge from response
-            expectedChallenge: isValidChallenge,
+            expectedChallenge: options.expectedChallenge ?? isValidChallenge,
             expectedOrigin,
             expectedRPID,
             credential: {
@@ -343,7 +343,7 @@ export async function verifyAuthentication(
                 // The actual security is provided by the on-chain signature verification
                 counter: 0,
             },
-            requireUserVerification: false,
+            requireUserVerification: options.requireUserVerification ?? false,
         });
         if (!verification.verified) {
             throw new HTTPException(400, { message: 'Could not verify authentication' });

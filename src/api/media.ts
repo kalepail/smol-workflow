@@ -1,3 +1,4 @@
+import { isAudioModerated, isModerated } from '../utils/moderation'
 import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
@@ -269,6 +270,11 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 	if (edgeCache) {
 		const cached = await edgeCache.match(cacheKey)
 		if (cached && cached.status === 200) {
+			const sourceId = /(?:^|,\s*)smol:([^,]+):media(?:,|$)/.exec(cached.headers.get('Cache-Tag') ?? '')?.[1]
+			if (await isAudioModerated(env.SMOL_D1, musicId, sourceId)) {
+				await cached.body?.cancel().catch(() => {})
+				return c.body(null, 404, { 'Cache-Control': 'no-store' })
+			}
 			const contentLengthRaw = cached.headers.get('Content-Length')
 			const size = contentLengthRaw !== null && /^\d+$/.test(contentLengthRaw) ? Number(contentLengthRaw) : null
 			if (size !== null) {
@@ -347,6 +353,10 @@ song.get('/:id{.+\\.mp3}', async (c) => {
 		throw new HTTPException(404, { message: 'Song not found' })
 	}
 
+	const sourceId = objectMeta.customMetadata?.smolId
+	if (await isAudioModerated(env.SMOL_D1, musicId, sourceId)) {
+		return c.body(null, 404, { 'Cache-Control': 'no-store' })
+	}
 	const headers = buildSongHeaders(musicId, objectMeta)
 	const etag = normalizeEtag(headers.get('ETag'))
 	const lastModified = headers.get('Last-Modified')
@@ -449,6 +459,7 @@ image.get('/:id{.+\\.png}', async (c) => {
 	const isHead = req.method === 'HEAD'
 	const id = req.param('id')
 	const smolId = id.replace(/\.png$/, '')
+	if (await isModerated(env.SMOL_D1, smolId)) return c.body(null, 404, { 'Cache-Control': 'no-store' })
 	const scale = req.query('scale')
 	let scaleValue: number | null = null
 
@@ -680,6 +691,8 @@ video.get(`/${VIDEO_MUX_VERSION}/:smolId/:musicFile{.+\\.mp4}`, async (c) => {
 	if (!SMOL_ID_RE.test(smolId) || !MUSIC_ID_RE.test(musicId)) {
 		throw new HTTPException(404, { message: 'Video not found' })
 	}
+
+	if (await isModerated(env.SMOL_D1, smolId)) return c.body(null, 404, { 'Cache-Control': 'no-store' })
 
 	// Gate EVERY request (warm or cold) on published D1 row, authorized take, and normalized safety policy.
 	// Consult DO on KV miss (propagation lag after publish) and fail closed (503) if the record is unresolved.

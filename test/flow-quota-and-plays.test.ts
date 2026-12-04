@@ -892,7 +892,7 @@ test('Coordinated reserve under RPC failures: lost user reply releases by claimI
 	assert.equal(await globalStub.getPendingUserReleaseCount(), 0)
 })
 
-test('Plays: audio GETs stay D1-free; beacon validates, dedupes, and rate-limits', async () => {
+test('Plays: audio GETs only read moderation; beacon validates, dedupes, and rate-limits', async () => {
 	const audioBytes = makeAudioBytes(7, 2048)
 	const putTrack = (harness: Harness, track: string, smolId: string) => harness.r2.bucket.put(`${track}.mp3`, audioBytes, {
 		httpMetadata: { contentType: 'audio/mpeg' },
@@ -914,7 +914,8 @@ test('Plays: audio GETs stay D1-free; beacon validates, dedupes, and rate-limits
 		assert.ok(cold.headers.get('ETag'))
 		assert.equal((await harness.send('/song/track-bcn-1.mp3')).status, 200)
 		assert.equal((await harness.send('/song/track-bcn-1.mp3', { headers: { Range: 'bytes=0-' } })).status, 206)
-		assert.equal(harness.getD1TotalCalls(), 0, 'Beacon mode audio GETs must perform zero D1 queries')
+		assert.equal(harness.getD1TotalCalls(), 3, 'one moderation lookup per audio request')
+		assert.equal(harness.smolsTable.get('smol-b1')?.Plays, 0, 'media GETs never count plays')
 
 		assert.equal((await beacon(harness, 'bad%20id!', '198.51.100.1')).status, 400)
 		assert.equal((await beacon(harness, 'nonexistent-song', '198.51.100.99')).status, 404)

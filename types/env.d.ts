@@ -22,6 +22,9 @@ interface KaleWorkerBinding extends Fetcher, KaleWorkerChainReads {
 // `Cloudflare.Env` get them, so `wrangler types` can regenerate independently.
 interface SmolSecrets {
 	SECRET: string
+	NATIVE_JWT_SECRET?: string
+	NATIVE_API_ENABLED?: string
+	LOGIN_CHALLENGE_MODE?: string
 	ADMIN_SECRET?: string
 	ALLOW_LOCALHOST_ORIGINS?: string
 	SK: string

@@ -107,6 +107,8 @@
    * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
    */
     "vars": {
+        "NATIVE_API_ENABLED": "true",
+        "LOGIN_CHALLENGE_MODE": "dual",
         "RPC_URL": "https://rpc.lightsail.network/",
         "NETWORK_PASSPHRASE": "Public Global Stellar Network ; September 2015",
         "SMOL_CONTRACT_ID": "CBRNUVLGFM5OYWAGZVGU7CTMP2UJLKZCLFY2ANUCK5UGKND6BBAA5PLA",
@@ -133,7 +135,7 @@
    * Note: Use secrets to store sensitive data.
    * https://developers.cloudflare.com/workers/configuration/secrets/
    */
-    // Required Worker secrets: SECRET, SK, PIXELLAB_KEY, CF_API_TOKEN, CF_ZONE_ID, CF_AIG_TOKEN (optional: ADMIN_SECRET for admin routes; per-address quota overrides live in UserQuotaDO v8). CF_AI_GATEWAY_ID ("smol") is ElevenLabs-only (60 req/day); never route Workers AI through it.
+    // Required Worker secrets: SECRET, NATIVE_JWT_SECRET, SK, PIXELLAB_KEY, CF_API_TOKEN, CF_ZONE_ID, CF_AIG_TOKEN (optional: ADMIN_SECRET for admin routes; per-address quota overrides live in UserQuotaDO v8). CF_AI_GATEWAY_ID ("smol") is ElevenLabs-only (60 req/day); never route Workers AI through it.
     /**
    * Service Bindings (communicate between multiple Workers)
    * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings

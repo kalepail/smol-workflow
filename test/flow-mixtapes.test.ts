@@ -121,6 +121,8 @@ function buildHarness(options: { ai?: AiHandler; aiEnabled?: string; seed?: numb
 	for (const m of seededShuffle(FIXTURE.mixtapes, options.seed ?? 7)) insertMixtape.run(m.Id, m.Title, m.Desc, m.Smols, m.Address, m.Created_At)
 	db.exec(MIGRATION_0002)
 	db.exec(MIGRATION_0003)
+	db.exec('CREATE TABLE Users (Username TEXT NOT NULL, Address TEXT NOT NULL)')
+	db.exec(readFileSync(new URL('../migrations/0005_ios_native.sql', import.meta.url), 'utf8'))
 
 	const { d1, hooks } = createSqliteD1(db)
 	const edge = createMockEdgeCache()

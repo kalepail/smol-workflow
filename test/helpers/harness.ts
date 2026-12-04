@@ -436,6 +436,10 @@ export function createMockDoNamespace(r2Bucket?: ReturnType<typeof createMockR2B
 					...(existingAttempt ? { existingAttempt: structuredClone(existingAttempt) } : {}),
 				}
 			},
+			async seedGenerationIfEmpty(entries: Record<string, unknown>) {
+				if (storage.has('payload')) return
+				for (const [key, value] of Object.entries(entries)) storage.set(key, structuredClone(value))
+			},
 			async seedRetrySuccessorIfEmpty(entries: Record<string, unknown>) {
 				if (storage.size === 0) {
 					for (const [k, v] of Object.entries(entries)) {
@@ -757,10 +761,15 @@ export function createSqliteD1(db: DatabaseSync) {
 
 		runSync() {
 			stats.statements.push(this.sql)
-			const result = db.prepare(this.sql).run(...normalize(this.args))
+			const statement = db.prepare(this.sql)
+			const args = normalize(this.args)
+			const results = statement.columns().length ? statement.all(...args) : []
+			const result = statement.columns().length
+				? db.prepare('SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid').get() as { changes: number; lastInsertRowid: number }
+				: statement.run(...args)
 			return {
 				success: true,
-				results: [],
+				results: results.map((row) => plain(row)),
 				meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) },
 			}
 		}

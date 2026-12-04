@@ -1,0 +1,97 @@
+import { HTTPException } from 'hono/http-exception'
+import { normalizeBase64UrlId } from '../passkey'
+
+export const AUTH_RP_ID = 'smol.xyz'
+export const AUTH_ORIGIN = 'https://smol.xyz'
+
+// Dual mode must still recognize server-issued challenges after their expired rows are pruned.
+const ISSUED_PREFIX = Buffer.from('smol-v1:')
+
+type Purpose = 'signin' | 'signup' | 'delete-account'
+type Binding = {
+	purpose: Purpose
+	channel: 'web' | 'native'
+	subject?: string
+	operation?: string
+}
+
+export async function issueAuthChallenge(db: D1Database, binding: Binding) {
+	const id = crypto.randomUUID()
+	const entropy = crypto.getRandomValues(new Uint8Array(32 - ISSUED_PREFIX.length))
+	const challenge = Buffer.concat([ISSUED_PREFIX, entropy]).toString('base64url')
+	const now = Date.now()
+	const expiresAt = new Date(now + 5 * 60_000).toISOString()
+	await db.prepare(`
+		INSERT INTO AuthChallenges (id, challenge, purpose, channel, rp_id, subject, operation, created_at, expires_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`).bind(id, challenge, binding.purpose, binding.channel, AUTH_RP_ID, binding.subject ?? null,
+		binding.operation ?? null, new Date(now).toISOString(), expiresAt).run()
+	return { challengeId: id, challenge, rpId: AUTH_RP_ID, expiresAt }
+}
+
+type ChallengeRow = {
+	id: string
+	purpose: string
+	channel: string
+	rp_id: string
+	subject: string | null
+	operation: string | null
+	expires_at: string
+	consumed_at: string | null
+}
+
+function invalidChallenge(): never {
+	throw new HTTPException(400, { message: 'Invalid, expired, or already used passkey challenge' })
+}
+
+/** Select the expected value before verification, then consume it only after proof succeeds. */
+export async function prepareAuthChallenge(
+	db: D1Database,
+	response: unknown,
+	binding: Binding,
+	options: { challengeId?: unknown; allowLegacy?: boolean; requireSubject?: boolean } = {},
+) {
+	let challenge: string
+	let issued: boolean
+	try {
+		const credential = response as { response?: { clientDataJSON?: unknown } } | null
+		const encoded = normalizeBase64UrlId(credential?.response?.clientDataJSON)
+		const clientData = JSON.parse(encoded?.buffer.toString('utf8') ?? '')
+		const nonce = normalizeBase64UrlId(clientData?.challenge)
+		if (!nonce || nonce.buffer.length < 16) invalidChallenge()
+		challenge = clientData.challenge
+		issued = nonce.buffer.subarray(0, ISSUED_PREFIX.length).equals(ISSUED_PREFIX)
+	} catch {
+		return invalidChallenge()
+	}
+
+	const row = await db.prepare('SELECT * FROM AuthChallenges WHERE challenge = ?')
+		.bind(challenge).first<ChallengeRow>()
+	if (!row && !issued && options.allowLegacy && options.challengeId === undefined) {
+		return { challenge, bound: false, consume: async () => {} }
+	}
+	if (!row
+		|| (options.challengeId !== undefined && row.id !== options.challengeId)
+		|| row.purpose !== binding.purpose || row.channel !== binding.channel || row.rp_id !== AUTH_RP_ID
+		|| (row.subject !== null && row.subject !== binding.subject)
+		|| (options.requireSubject && row.subject !== binding.subject)
+		|| row.operation !== (binding.operation ?? null)
+		|| row.consumed_at !== null || row.expires_at <= new Date().toISOString()) {
+		return invalidChallenge()
+	}
+
+	return {
+		challenge,
+		bound: true,
+		async consume() {
+			const now = new Date().toISOString()
+			const result = await db.prepare(`
+				UPDATE AuthChallenges SET consumed_at = ?
+				WHERE challenge = ? AND purpose = ? AND channel = ? AND rp_id = ?
+					AND subject IS ? AND operation IS ? AND consumed_at IS NULL AND expires_at > ?
+			`).bind(now, challenge, binding.purpose, binding.channel, AUTH_RP_ID,
+				row.subject, row.operation, now).run()
+			if (result.meta.changes !== 1) invalidChallenge()
+		},
+	}
+}

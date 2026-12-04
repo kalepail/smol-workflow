@@ -1,6 +1,7 @@
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
+import { catalogViewer } from '../utils/moderation'
 import { requireAdmin } from '../middleware/auth'
 import { privateNoStore, readJsonBody } from '../utils/http'
 import { parsePaginationParams } from '../utils/pagination'
@@ -37,9 +38,10 @@ function parseBooleanParam(value: string | null): boolean | undefined {
 // Admin responses (including 401/404 from requireAdmin) are never cached.
 search.use('/admin/*', privateNoStore, requireAdmin)
 
-search.get('/', async (c) => {
+export async function getSearch(c: Context<HonoEnv, '/'>) {
 	const url = new URL(c.req.url)
 	const results = await searchPublicSmols(c.env, {
+		viewer: catalogViewer(c),
 		query: url.searchParams.get('q') ?? '',
 		limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
 		instrumental: parseBooleanParam(url.searchParams.get('instrumental')),
@@ -47,11 +49,13 @@ search.get('/', async (c) => {
 
 	c.header('Cache-Control', 'no-store')
 	return c.json(results)
-})
+}
+search.get('/', getSearch)
 
-search.get('/:id/similar', async (c) => {
+export async function getSimilar(c: Context<HonoEnv, '/:id/similar'>) {
 	const url = new URL(c.req.url)
 	const results = await searchSimilarSmols(c.env, {
+		viewer: catalogViewer(c),
 		id: c.req.param('id'),
 		refine: url.searchParams.get('refine') ?? undefined,
 		limit: url.searchParams.get('limit') ? Number(url.searchParams.get('limit')) : undefined,
@@ -59,7 +63,8 @@ search.get('/:id/similar', async (c) => {
 
 	c.header('Cache-Control', 'no-store')
 	return c.json(results)
-})
+}
+search.get('/:id/similar', getSimilar)
 
 search.post('/admin/reindex/:id', async (c) => {
 	const ok = await queueSearchIndexingById(c.env, c.req.param('id'))
