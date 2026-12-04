@@ -530,7 +530,7 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 		delete stubs.env.CF_API_TOKEN
 		delete stubs.env.CF_ZONE_ID
 	})
-	t.mock.method(globalThis, 'fetch', async () => Response.json({ success: true }))
+	t.mock.method(globalThis, 'fetch', async () => Response.json({ success: false }, { status: 401 }))
 	const owner = await h.signup()
 	const other = await h.signup()
 	const web = await createAuthToken(owner.address, secret)
@@ -614,6 +614,14 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	assert.equal(h.messages.some((message) => message.type === 'delete' && message.smolId === 'erased'), true)
 	assert.equal(await h.bucket.bucket.head('extra-take.mp3'), null)
 	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AccountDeletionCleanup').get()?.n, 0)
+
+	const empty = await h.signup()
+	const emptyChallenge = await h.challenge('delete-account', empty.token)
+	const emptyDeletion = await send('/account', 'DELETE', {
+		challengeId: emptyChallenge.challengeId, response: empty.assertion(emptyChallenge.challenge),
+	}, empty.token)
+	assert.equal(emptyDeletion.status, 200)
+	assert.equal((await emptyDeletion.json() as { status: string }).status, 'deleted')
 })
 
 test('native signup can retry before commit and its passkey can use a bound web login', async (t) => {

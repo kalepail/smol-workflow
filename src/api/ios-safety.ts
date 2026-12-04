@@ -169,6 +169,7 @@ moderationAdmin.post('/moderate', privateNoStore, requireAdmin, async (c) => {
 safety.get('/account/deletions/:id', async (c) => {
 	const receipt = await getAccountDeletion(c.env.SMOL_D1, c.req.param('id'))
 	if (!receipt) return c.json({ error: 'Deletion receipt not found' }, 404)
+	if (receipt.status === 'deleting') runBackground(c, runAccountDeletionCleanup(c.env, receipt.receiptId))
 	return c.json(receipt)
 })
 
@@ -189,7 +190,7 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 		INSERT INTO AccountDeletionCleanup (receipt_id, kind, target_id, data, next_attempt_at)
 		SELECT ?2, '${kind}', job.target_id, job.data, ?3 FROM (${query}) job WHERE ${admitted}
 	`).bind(address, receiptId, now)
-	const [, deletion] = await db.batch([
+	const [, deletion, , publishedJobs, pendingJobs, mixtapeJobs, catalogJobs] = await db.batch([
 		proof.claim(receiptId),
 		db.prepare(`INSERT INTO AccountStatus (address, status, reason, updated_at)
 			SELECT ?1, 'deleted', ?2, ?3 WHERE EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ?4 AND consumption_id = ?2)
@@ -203,7 +204,8 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 			FROM Smols s WHERE s.Id IN (${unminted})`),
 		enqueue('pending', "SELECT id AS target_id, json_object('address', ?1) AS data FROM PendingSmols WHERE address = ?1"),
 		enqueue('mixtape', "SELECT Id AS target_id, '{}' AS data FROM Mixtapes WHERE Address = ?1"),
-		enqueue('catalog', "SELECT ?1 AS target_id, '{}' AS data"),
+		enqueue('catalog', `SELECT ?1 AS target_id, '{}' AS data
+			WHERE EXISTS (SELECT 1 FROM Smols WHERE Address = ?1) OR EXISTS (SELECT 1 FROM Mixtapes WHERE Address = ?1)`),
 		db.prepare(`UPDATE NativeSessions SET revoked_at = ?3 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
 			.bind(address, receiptId, now),
 		guarded(`DELETE FROM Likes WHERE (Address = ?1 OR Id IN (${unminted}))`),
@@ -228,6 +230,9 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 		guarded('UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1'),
 	])
 	if (!deletion.meta.changes) return c.json({ error: 'Invalid proof or account unavailable' }, 400)
+	if ([publishedJobs, pendingJobs, mixtapeJobs, catalogJobs].every((job) => !job.meta.changes)) {
+		return c.json({ receiptId, status: 'deleted', deletedAt: now })
+	}
 	runBackground(c, runAccountDeletionCleanup(c.env, receiptId))
 	return c.json({ receiptId, status: 'deleting', deletedAt: now }, 202)
 })

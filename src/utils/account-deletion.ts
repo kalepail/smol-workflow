@@ -9,6 +9,7 @@ type CleanupJob = {
 	kind: 'smol' | 'pending' | 'mixtape' | 'catalog'
 	target_id: string
 	data: string
+	deleted_at: string
 }
 
 type SongCleanup = {
@@ -20,6 +21,9 @@ type SongCleanup = {
 }
 
 const jobKey = 'receipt_id = ? AND kind = ? AND target_id = ?'
+// Public catalog entries live for at most 90s, including stale-while-revalidate.
+// Media cache hits pass the synchronous tombstone checks even when global purge is unavailable.
+const CATALOG_CACHE_GRACE_MS = 2 * 60_000
 
 export async function getAccountDeletion(db: D1Database, id: string) {
 	if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id)) return null
@@ -74,7 +78,8 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 			SELECT receipt_id, kind, target_id FROM AccountDeletionCleanup
 			WHERE next_attempt_at <= ?2 AND (?3 IS NULL OR receipt_id = ?3)
 			ORDER BY next_attempt_at, kind LIMIT 20
-		) RETURNING receipt_id, kind, target_id, data
+		) RETURNING receipt_id, kind, target_id, data,
+			(SELECT deleted_at FROM AccountDeletionReceipts WHERE id = receipt_id) AS deleted_at
 	`).bind(lease, now, receiptId ?? null).all<CleanupJob>()
 	const completed = (await Promise.all(claim.results.map(async (job) => {
 		try {
@@ -84,7 +89,15 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 			return null
 		}
 	}))).filter((entry) => entry !== null)
-	if (!completed.length || !await purgeCacheByTags(completed.flatMap(({ tags }) => tags))) return
-	await db.batch(completed.map(({ job }) => db.prepare(`DELETE FROM AccountDeletionCleanup WHERE ${jobKey} AND next_attempt_at = ?`)
-		.bind(job.receipt_id, job.kind, job.target_id, lease)))
+	if (!completed.length) return
+	const purged = await purgeCacheByTags(completed.flatMap(({ tags }) => tags))
+	await db.batch(completed.map(({ job }) => {
+		const key = [job.receipt_id, job.kind, job.target_id, lease]
+		const retryAt = Date.parse(job.deleted_at) + CATALOG_CACHE_GRACE_MS
+		if (purged || retryAt <= nowMs) {
+			return db.prepare(`DELETE FROM AccountDeletionCleanup WHERE ${jobKey} AND next_attempt_at = ?`).bind(...key)
+		}
+		return db.prepare(`UPDATE AccountDeletionCleanup SET next_attempt_at = ? WHERE ${jobKey} AND next_attempt_at = ?`)
+			.bind(new Date(retryAt).toISOString(), ...key)
+	}))
 }
