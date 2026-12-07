@@ -109,7 +109,7 @@
     "vars": {
         "NATIVE_API_ENABLED": "true",
         "LOGIN_CHALLENGE_MODE": "dual",
-        "ANDROID_APK_KEY_HASHES": "",
+        "ANDROID_APK_KEY_HASHES": "KtiADvDITy2ug6u2EGWjNXZ3cEmBB1DP5NUMTWKmVos",
         "RPC_URL": "https://rpc.lightsail.network/",
         "NETWORK_PASSPHRASE": "Public Global Stellar Network ; September 2015",
         "SMOL_CONTRACT_ID": "CBRNUVLGFM5OYWAGZVGU7CTMP2UJLKZCLFY2ANUCK5UGKND6BBAA5PLA",
