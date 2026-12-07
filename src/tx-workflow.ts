@@ -663,7 +663,7 @@ export class TxWorkflow extends WorkflowEntrypoint<Env, WorkflowTxParams> {
 
 				const result = await this.env.SMOL_D1.prepare(`
 					UPDATE Smols
-					SET Mint_Token = ?1, Mint_Amm = ?2
+					SET Mint_Token = ?1, Mint_Amm = ?2, Public = 1
 					WHERE Id = ?3 AND Mint_Token IS NULL AND Mint_Amm IS NULL
 				`)
 					.bind(tokenSACAddress, cometAMMAddress, id)
@@ -697,7 +697,7 @@ export class TxWorkflow extends WorkflowEntrypoint<Env, WorkflowTxParams> {
 				const statements = verifiedPairs.map(({ id, token, amm }) =>
 					this.env.SMOL_D1.prepare(`
 						UPDATE Smols
-						SET Mint_Token = ?1, Mint_Amm = ?2
+						SET Mint_Token = ?1, Mint_Amm = ?2, Public = 1
 						WHERE Id = ?3 AND Mint_Token IS NULL AND Mint_Amm IS NULL
 					`).bind(token, amm, id)
 				);

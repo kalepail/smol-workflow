@@ -523,11 +523,9 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 			...(videoEligible && primaryMusicId ? { video_path: videoPublicPath(id, primaryMusicId) } : {}),
 		})
 
-		if (viewKey !== undefined) {
+		if (viewKey !== undefined || payload?.sub) {
 			response.headers.set('Cache-Control', 'private, no-store')
 			response.headers.set('CDN-Cache-Control', 'no-store')
-		} else if (payload?.sub) {
-			response.headers.set('Cache-Control', 'private, max-age=30')
 		} else {
 			response.headers.set('Cache-Control', 'public, max-age=30, stale-while-revalidate=60')
 			response.headers.append('Cache-Tag', `smol:${id}:anonymous`)
@@ -537,25 +535,30 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 	}
 
 	// Not yet in D1 -> fetch from DO / workflow (in-progress SMOL)
-	if (!isDurableObjectId(id)) {
+	if (!payload?.sub || !isDurableObjectId(id)) {
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
 
 	const doid = env.DURABLE_OBJECT.idFromString(id)
 	const stub = env.DURABLE_OBJECT.get(doid)
-	const instance = await new Promise<WorkflowInstance | null>(async (resolve) => {
-		try {
-			resolve(await env.WORKFLOW.get(id))
-		} catch {
-			resolve(null)
-		}
-	})
-
 	const steps = (await stub.getSteps()) as Record<string, any> || {}
-	const wfStatus = instance && (await instance.status())
 
-	if (!payload?.sub || steps?.payload?.address !== payload.sub) {
+	if (steps?.payload?.address !== payload.sub) {
 		throw new HTTPException(404, { message: 'Smol not found' })
+	}
+
+	let wfStatus: InstanceStatus | null = null
+	try {
+		const instance = await env.WORKFLOW.get(id)
+		wfStatus = instance ? await instance.status() : null
+	} catch (err) {
+		if (!isWorkflowNotFoundError(err)) {
+			console.error('Failed to read workflow status for in-progress smol', {
+				id,
+				error: err instanceof Error ? err.message : String(err),
+			})
+		}
+		wfStatus = null
 	}
 
 	const failure = getSmolFailure(steps, wfStatus)
@@ -1645,9 +1648,9 @@ async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1
 	const id = req.param('id')
 	const payload = c.get('jwtPayload')!
 
-	type VisibilityRow = { Public: number; Mint_Token?: string | null; Mint_Amm?: string | null }
+	type VisibilityRow = { Public: number; Mint_Token?: string | null; Mint_Amm?: string | null; Mint_Open?: number | null }
 	const selectVisibility = () => env.SMOL_D1.prepare(`
-		SELECT Public, Mint_Token, Mint_Amm
+		SELECT Public, Mint_Token, Mint_Amm, NOT (${noOpenMintBatch('?1')}) AS Mint_Open
 		FROM Smols
 		WHERE Id = ?1 AND "Address" = ?2
 	`).bind(id, payload.sub)
@@ -1659,15 +1662,21 @@ async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1
 	}
 
 	// Allow hiding unminted songs (Public 1 -> 0), even if KV/classifier data is missing or unsafe.
-	// Block hiding minted songs (on-chain collectibles must remain public).
+	// Block hiding minted or minting songs (on-chain collectibles must remain public).
 	// Require authoritative KV + unambiguous safe classification ONLY when publishing (0 -> 1).
 	const currentPublic = smolRecord.Public === 1 ? 1 : 0
 	const targetPublic = desired ?? (currentPublic === 1 ? 0 : 1)
 
 	if (desired !== undefined && currentPublic === desired) return c.body(null, 204)
 
-	if (targetPublic === 0 && isMintedSmolRecord(smolRecord)) {
-		throw new HTTPException(409, { message: 'Minted songs must remain public' })
+	if (targetPublic === 0) {
+		if (isMintedSmolRecord(smolRecord)) {
+			throw new HTTPException(409, { message: 'Minted songs must remain public' })
+		}
+		if (smolRecord.Mint_Open) {
+			throw new HTTPException(409, { message: 'Minted or minting songs must remain public' })
+		}
+		await assertNotMinting(env, id, 'Minted or minting songs must remain public')
 	}
 
 	if (targetPublic === 1) {
@@ -1679,7 +1688,7 @@ async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1
 
 	// Write the validated target visibility with compare-and-set against the value read so
 	// concurrent hide requests can NEVER double-toggle an unsafe smol back to Public = 1,
-	// and a concurrent mint racing with hide can NEVER hide a newly minted song.
+	// and a concurrent mint racing with hide can NEVER hide a newly minted or minting song.
 	const updateSql = targetPublic === 0
 		? `
 		UPDATE Smols
@@ -1687,6 +1696,7 @@ async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1
 		WHERE Id = ?2 AND "Address" = ?3 AND Public = ?4
 			AND (Mint_Token IS NULL OR TRIM(Mint_Token) = '')
 			AND (Mint_Amm IS NULL OR TRIM(Mint_Amm) = '')
+			AND ${noOpenMintBatch('?2')}
 	`
 		: `
 		UPDATE Smols
@@ -1702,10 +1712,15 @@ async function changeSmolVisibility(c: Context<HonoEnv, '/:id'>, desired?: 0 | 1
 	const updated = reread?.results?.[0] ?? null
 
 	const visibleUpdate = requireOwnedVisibilityToggle(updated)
-	if (targetPublic === 0 && visibleUpdate.Public === 1 && updated && isMintedSmolRecord(updated)) {
-		throw new HTTPException(409, { message: 'Minted songs must remain public' })
+	if (targetPublic === 0 && visibleUpdate.Public === 1 && updated) {
+		if (isMintedSmolRecord(updated)) {
+			throw new HTTPException(409, { message: 'Minted songs must remain public' })
+		}
+		if (updated.Mint_Open) {
+			throw new HTTPException(409, { message: 'Minted or minting songs must remain public' })
+		}
 	}
-	if (!change.meta.changes && visibleUpdate.Public !== targetPublic && (desired !== undefined || targetPublic === 1)) {
+	if (!change.meta.changes && visibleUpdate.Public !== targetPublic) {
 		throw new HTTPException(409, { message: 'Smol visibility could not be changed' })
 	}
 	const playlistTags = await playlistCacheTags(await getPlaylistTitlesForSmol(env, id))
@@ -1750,18 +1765,25 @@ export async function swapSmol(c: Context<HonoEnv, '/:smol_id/:song_id'>) {
 		throw new HTTPException(400, { message: 'Missing song_id' })
 	}
 
-	const result = await env.SMOL_D1.prepare(`
-		UPDATE Smols SET
-			Song_1 = Song_2,
-			Song_2 = Song_1
-		WHERE Id = ?1
-		AND Song_2 = ?2
-		AND Song_2 IS NOT NULL
-		AND Song_2 != ''
-		AND "Address" = ?3
-	`)
-		.bind(smol_id, song_id, payload.sub)
-		.run()
+	const [result] = await env.SMOL_D1.batch([
+		env.SMOL_D1.prepare(`
+			UPDATE Smols SET
+				Song_1 = Song_2,
+				Song_2 = Song_1
+			WHERE Id = ?1
+			AND Song_2 = ?2
+			AND Song_2 IS NOT NULL
+			AND Song_2 != ''
+			AND "Address" = ?3
+		`).bind(smol_id, song_id, payload.sub),
+		env.SMOL_D1.prepare(`
+			UPDATE MixtapeState
+			SET Epoch = Epoch + 1
+			WHERE Id = 1
+			AND changes() > 0
+			AND EXISTS (SELECT 1 FROM MixtapeMember WHERE smol_id = ?1)
+		`).bind(smol_id),
+	])
 
 	if (result.meta.changes === 0) {
 		if (c.get('native') && await env.SMOL_D1.prepare('SELECT 1 FROM Smols WHERE Id = ? AND Song_1 = ? AND Address = ?')
@@ -1803,11 +1825,11 @@ function readDeletableSmol(env: Env, id: string): Promise<DeletableSmol | null> 
 }
 
 /** 409 while an unresolved mint receipt covers the song (or its asset prefix); 503 if unreadable. */
-async function assertNotMinting(env: Env, id: string): Promise<void> {
+async function assertNotMinting(env: Env, id: string, conflictMessage = 'Smol has a mint in progress'): Promise<void> {
 	try {
 		await assertNoUnresolvedMintReceipt(env, [id])
 	} catch (error) {
-		if (error instanceof MintIneligible) throw new HTTPException(409, { message: 'Smol has a mint in progress' })
+		if (error instanceof MintIneligible) throw new HTTPException(409, { message: conflictMessage })
 		throw new HTTPException(503, { message: 'Unable to verify mint status; please retry shortly' })
 	}
 }
