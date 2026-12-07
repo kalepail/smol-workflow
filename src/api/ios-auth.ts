@@ -6,7 +6,8 @@ import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { sign } from 'hono/jwt'
 import type { HonoEnv } from '../types'
-import { assertContractUndeployed, derivePasskeyKitContractId, normalizeBase64UrlId, verifyAuthentication } from '../passkey'
+import { assertContractUndeployed, derivePasskeyKitContractId, normalizeBase64UrlId, verifyAuthenticationForTarget } from '../passkey'
+import { parseAndroidOrigins } from '../utils/android-origins'
 import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
 import { readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
@@ -36,16 +37,27 @@ async function checked<T>(verifyProof: () => Promise<T>): Promise<T> {
 	}
 }
 
+function nativeExpectedOrigins(env: Env): string[] {
+	try {
+		return [AUTH_ORIGIN, ...parseAndroidOrigins(env.ANDROID_APK_KEY_HASHES)]
+	} catch (error) {
+		console.error(error)
+		return [AUTH_ORIGIN]
+	}
+}
+
 async function verifyNativeAssertion(
 	env: Env, user: User, keyId: string, rawResponse: unknown, challenge: string,
 ) {
 	const response = rawResponse as AuthenticationResponseJSON
 	if (response?.id !== keyId || response.rawId !== keyId) invalidProof()
+	const expectedOrigins = nativeExpectedOrigins(env)
 	if (!user.publicKey) {
 		// Historical web accounts have no local key. The original credential controls its derived wallet.
+		const target = { expectedOrigin: expectedOrigins, expectedRPID: [AUTH_RP_ID] }
 		for (const protocol of ['passkey-kit', 'smart-account-kit'] as const) {
 			try {
-				await verifyAuthentication(AUTH_ORIGIN, keyId, user.address, response, env.RPC_URL, protocol,
+				await verifyAuthenticationForTarget(target, keyId, user.address, response, env.RPC_URL, protocol,
 					env.KALE_WORKER, { expectedChallenge: challenge, requireUserVerification: true })
 				return
 			} catch (error) {
@@ -54,7 +66,7 @@ async function verifyNativeAssertion(
 		}
 		return invalidProof()
 	}
-	await verifyStoredPasskey(keyId, user.publicKey, response, challenge)
+	await verifyStoredPasskey(keyId, user.publicKey, response, challenge, expectedOrigins)
 }
 
 iosAuth.post('/auth/challenge', async (c, next) => {
@@ -97,7 +109,7 @@ iosAuth.post('/auth/exchange', async (c) => {
 		}
 		const verification = await checked(() => verifyRegistrationResponse({
 			response: response as RegistrationResponseJSON, expectedChallenge: proof.challenge,
-			expectedOrigin: [AUTH_ORIGIN], expectedRPID: AUTH_RP_ID,
+			expectedOrigin: nativeExpectedOrigins(env), expectedRPID: AUTH_RP_ID,
 			requireUserVerification: true, supportedAlgorithmIDs: [-7],
 		}))
 		const credential = verification.registrationInfo?.credential

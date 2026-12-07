@@ -24,8 +24,8 @@ export const APPROVED_SMOL_RP_HOSTS = [
 const APPROVED_SMOL_RP_HOST_SET = new Set<string>(APPROVED_SMOL_RP_HOSTS);
 const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1']);
 
-export interface PasskeyVerificationTarget {
-    expectedOrigin: string;
+export interface PasskeyVerificationTarget<Origin extends string | string[] = string> {
+    expectedOrigin: Origin;
     expectedRPID: string[];
 }
 
@@ -316,8 +316,20 @@ export async function verifyAuthentication(
     binding?: MainnetChainReads,
     options: PasskeyOriginOptions = {},
 ) {
-    const { expectedOrigin, expectedRPID } = resolvePasskeyVerificationTarget(host, options);
+    return verifyAuthenticationForTarget(resolvePasskeyVerificationTarget(host, options),
+        keyId, contractId, response, rpcUrl, protocol, binding, options);
+}
 
+export async function verifyAuthenticationForTarget(
+    { expectedOrigin, expectedRPID }: PasskeyVerificationTarget<string | string[]>,
+    keyId: string,
+    contractId: string,
+    response: AuthenticationResponseJSON,
+    rpcUrl: string,
+    protocol: Protocol,
+    binding: MainnetChainReads | undefined,
+    options: Omit<PasskeyOriginOptions, 'allowLocalhost'>,
+) {
     try {
         const gateway = typeof binding?.readEntries === 'function' ? binding : undefined;
         const read = getSignerReader(rpcUrl, gateway);

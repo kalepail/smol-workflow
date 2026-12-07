@@ -29,6 +29,7 @@ ios.use('*', (c, next) => {
 ios.get('/config', (c) => c.json({
 	minIosVersion: '26.1',
 	minAppVersion: '1.0.0',
+	android: { minSdk: 31, minAppVersion: '1.0.0' },
 	providers: ['aisonggenerator', 'elevenlabs'],
 	legal: { termsUrl: 'https://smol.xyz/terms', privacyUrl: 'https://smol.xyz/privacy', supportEmail: 'support@smol.xyz' },
 }))

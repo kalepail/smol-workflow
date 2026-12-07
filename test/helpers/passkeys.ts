@@ -1,5 +1,22 @@
 import assert from 'node:assert/strict'
-import { createHash, sign as cryptoSign, type generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign, type KeyObject } from 'node:crypto'
+import { derivePasskeyKitContractId } from '../../src/passkey'
+
+export function createPasskeyFixture() {
+	const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+	const credentialId = randomBytes(32)
+	const keyId = credentialId.toString('base64url')
+	const spki = publicKey.export({ type: 'spki', format: 'der' })
+	const cosePublicKey = buildCosePublicKeyFromSpki(spki)
+	const defaults = { origin: 'https://smol.xyz', rpId: 'smol.xyz', credentialId, userVerified: true }
+	return {
+		address: derivePasskeyKitContractId(keyId), keyId, cosePublicKey, credentialId, publicPoint: spki.subarray(-65),
+		registration: (challenge: string, options: Partial<typeof defaults> = {}) =>
+			buildMockRegistrationResponse({ ...defaults, ...options, challenge, cosePublicKey }),
+		assertion: (challenge: string, options: Partial<typeof defaults> = {}) =>
+			buildMockAuthenticationResponse({ ...defaults, ...options, challenge, privateKey }),
+	}
+}
 
 function encodeCborUint(majorType: number, value: number): Buffer {
 	const prefix = majorType << 5
@@ -91,7 +108,7 @@ export function buildMockAuthenticationResponse(params: {
 	challenge: string
 	credentialId: Buffer
 	userVerified?: boolean
-	privateKey: ReturnType<typeof generateKeyPairSync>['privateKey']
+	privateKey: KeyObject
 }) {
 	const rpIdHash = createHash('sha256').update(params.rpId).digest()
 	const flags = Buffer.from([params.userVerified ? 0x05 : 0x01]) // UP, with optional UV

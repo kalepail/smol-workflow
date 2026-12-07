@@ -1,12 +1,11 @@
 import assert from 'node:assert/strict'
-import { generateKeyPairSync, randomBytes } from 'node:crypto'
+import { randomBytes } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test, { after, before, type TestContext } from 'node:test'
 import { sign, decode } from 'hono/jwt'
 import { xdr } from '@stellar/stellar-sdk/base'
 import { contractDataKey, storageKey } from '../src/utils/chain'
-import { derivePasskeyKitContractId } from '../src/passkey'
 import { issueAuthChallenge, prepareAuthChallenge } from '../src/utils/auth-challenges'
 import { pruneAuthRecords } from '../src/utils/auth-prune'
 import { nativeSigningKey } from '../src/middleware/native-auth'
@@ -14,7 +13,7 @@ import {
 	createAuthToken, createMockDoNamespace, createMockEdgeCache, createMockExecutionContext,
 	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, FAKE_PNG_B64,
 } from './helpers/harness'
-import { buildCosePublicKeyFromSpki, buildMockRegistrationResponse, buildMockAuthenticationResponse } from './helpers/passkeys'
+import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
 const origin = 'https://smol.xyz'
 const secret = 'web-fixture-key'
@@ -31,22 +30,6 @@ before(async () => {
 	worker = await import('../src/index')
 })
 after(() => stubs.cleanup())
-
-function passkey() {
-	const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-	const credentialId = randomBytes(32)
-	const keyId = credentialId.toString('base64url')
-	const spki = publicKey.export({ type: 'spki', format: 'der' })
-	const cosePublicKey = buildCosePublicKeyFromSpki(spki)
-	const defaults = { origin, rpId: 'smol.xyz', credentialId, userVerified: true }
-	return {
-		address: derivePasskeyKitContractId(keyId), keyId, cosePublicKey, credentialId, publicPoint: spki.subarray(-65),
-		registration: (challenge: string, options: Partial<typeof defaults> = {}) =>
-			buildMockRegistrationResponse({ ...defaults, ...options, challenge, cosePublicKey }),
-		assertion: (challenge: string, options: Partial<typeof defaults> = {}) =>
-			buildMockAuthenticationResponse({ ...defaults, ...options, challenge, privateKey }),
-	}
-}
 
 function setup(t: TestContext) {
 	const db = new DatabaseSync(':memory:')
