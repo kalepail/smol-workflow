@@ -15,8 +15,9 @@ import { deleteLike, getLikes, setLike } from './likes'
 import { getQuota } from './quota'
 import { recordPlay } from './plays'
 import {
-	checkMixtapeUniqueness, createMixtape, deleteMixtape, getMixtape, getMixtapes, getMyMixtapes,
-	mergeMixtape, patchMixtape, putMixtape, restoreMixtape,
+	addMixtapeDraftTrack, checkMixtapeUniqueness, createMixtape, deleteMixtape, deleteMixtapeDraft,
+	getMixtape, getMixtapeDraft, getMixtapes, getMyMixtapes, mergeMixtape, patchMixtape,
+	patchMixtapeDraft, putMixtape, removeMixtapeDraftTrack, restoreMixtape,
 } from './mixtapes'
 
 const ios = new Hono<HonoEnv>()
@@ -53,6 +54,11 @@ ios.post('/plays/:musicId', requireNativeAuth, recordPlay)
 
 ios.get('/mixtapes', optionalNativeAuth, getMixtapes)
 ios.get('/mixtapes/mine', requireNativeAuth, getMyMixtapes)
+ios.get('/mixtapes/draft', requireNativeAuth, getMixtapeDraft)
+ios.post('/mixtapes/draft/tracks', requireNativeAuth, addMixtapeDraftTrack)
+ios.delete('/mixtapes/draft/tracks/:smolId', requireNativeAuth, removeMixtapeDraftTrack)
+ios.patch('/mixtapes/draft', requireNativeAuth, patchMixtapeDraft)
+ios.delete('/mixtapes/draft', requireNativeAuth, deleteMixtapeDraft)
 ios.get('/mixtapes/:id', optionalNativeAuth, getMixtape)
 ios.post('/mixtapes', requireNativeAuth, createMixtape)
 ios.post('/mixtapes/check-uniqueness', requireNativeAuth, checkMixtapeUniqueness)

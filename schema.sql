@@ -128,6 +128,15 @@ CREATE TABLE IF NOT EXISTS MixtapeRetryClaim (
 CREATE INDEX IF NOT EXISTS idx_mixtape_retry_claim_created
 ON MixtapeRetryClaim(Created_At);
 
+-- Mirrors migrations/0007_mixtape_drafts.sql.
+CREATE TABLE IF NOT EXISTS MixtapeDrafts (
+    "Address" TEXT PRIMARY KEY,
+    Title TEXT NOT NULL DEFAULT '',
+    Desc TEXT NOT NULL DEFAULT '',
+    Smols TEXT NOT NULL DEFAULT '',
+    Updated_At DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TRIGGER IF NOT EXISTS trg_mixtape_epoch_smol_public
 AFTER UPDATE OF Public ON Smols
 WHEN OLD.Public IS NOT NEW.Public

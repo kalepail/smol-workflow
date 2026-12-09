@@ -64,6 +64,27 @@ interface MixtapeRow {
 export type MixtapeVisibilityRow = Pick<MixtapeRow,
 	'Id' | 'Address' | 'Title' | 'Desc' | 'Smols' | 'Created_At' | 'Ai_Verdict' | 'Visibility' | 'Revision'>
 
+interface MixtapeDraftRow {
+	Title: string
+	Desc: string
+	Smols: string
+	Updated_At: string
+}
+
+export interface MixtapeDraftTrackView {
+	Id: string
+	Title: string
+	Address: string
+	Public: number
+}
+
+export interface MixtapeDraftView {
+	Title: string
+	Desc: string
+	Smols: MixtapeDraftTrackView[]
+	Updated_At: string | null
+}
+
 interface MixtapeSmolRow {
 	Id: string
 	Title: string
@@ -206,6 +227,123 @@ async function loadPublicSmolRows(env: Env, ids: string[], includeTags = false, 
 	}
 
 	return rows
+}
+
+/** Load smols for a draft cart (includes private tracks so the builder can flag them). */
+async function loadDraftSmolRows(env: Env, ids: string[], viewer?: string): Promise<Map<string, MixtapeDraftTrackView>> {
+	const uniqueIds = [...new Set(ids)].filter(Boolean)
+	const rows = new Map<string, MixtapeDraftTrackView>()
+	const batches: string[][] = []
+
+	for (let index = 0; index < uniqueIds.length; index += D1_IN_CHUNK_SIZE) {
+		batches.push(uniqueIds.slice(index, index + D1_IN_CHUNK_SIZE))
+	}
+
+	const results = await Promise.all(batches.map((batch) => {
+		const placeholders = batch.map(() => '?').join(',')
+		const filter = catalogFilter('Smols', viewer)
+		return env.SMOL_D1.prepare(`
+				SELECT Id, Title, "Address" as Address, Public
+				FROM Smols
+				WHERE Id IN (${placeholders}) AND ${filter.sql}
+			`)
+			.bind(...batch, ...filter.bindings)
+			.all<MixtapeDraftTrackView>()
+	}))
+
+	for (const result of results) {
+		for (const row of result.results) {
+			rows.set(row.Id, row)
+		}
+	}
+
+	return rows
+}
+
+const EMPTY_DRAFT_VIEW: MixtapeDraftView = { Title: '', Desc: '', Smols: [], Updated_At: null }
+
+async function loadMixtapeDraftView(env: Env, address: string, viewer?: string): Promise<MixtapeDraftView> {
+	const row = await env.SMOL_D1.prepare(
+		'SELECT Title, Desc, Smols, Updated_At FROM MixtapeDrafts WHERE "Address" = ?1'
+	).bind(address).first<MixtapeDraftRow>()
+	if (!row) return { ...EMPTY_DRAFT_VIEW, Smols: [] }
+	const ids = parseStoredSmolIds(row.Smols)
+	const smolRows = ids.length ? await loadDraftSmolRows(env, ids, viewer) : new Map<string, MixtapeDraftTrackView>()
+	const smols = ids
+		.map((id) => smolRows.get(id))
+		.filter((track): track is MixtapeDraftTrackView => Boolean(track))
+	return {
+		Title: row.Title ?? '',
+		Desc: row.Desc ?? '',
+		Smols: smols,
+		Updated_At: row.Updated_At ?? null,
+	}
+}
+
+function parseSingleSmolId(value: unknown): string {
+	if (typeof value !== 'string' || !value.trim() || value.includes(',') || value.includes('"')) {
+		throw new HTTPException(400, { message: 'Invalid smol id in mixtape' })
+	}
+	return value.trim()
+}
+
+function parseDraftTitle(value: unknown): string {
+	if (value === null) return ''
+	if (typeof value !== 'string') {
+		throw new HTTPException(400, { message: 'Invalid title' })
+	}
+	if (value.length > MAX_MIXTAPE_TITLE_LENGTH) {
+		throw new HTTPException(400, { message: `Title must be ${MAX_MIXTAPE_TITLE_LENGTH} characters or less` })
+	}
+	return value
+}
+
+async function atomicAppendDraftTrack(env: Env, address: string, smolId: string): Promise<boolean> {
+	const result = await env.SMOL_D1.prepare(`
+		INSERT INTO MixtapeDrafts ("Address", Title, Desc, Smols, Updated_At)
+		VALUES (?1, '', '', ?2, CURRENT_TIMESTAMP)
+		ON CONFLICT ("Address") DO UPDATE SET
+			Smols = CASE WHEN Smols = '' THEN ?2 ELSE Smols || ',' || ?2 END,
+			Updated_At = CURRENT_TIMESTAMP
+		WHERE instr(',' || Smols || ',', ',' || ?2 || ',') = 0
+			AND (Smols = '' OR (length(Smols) - length(replace(Smols, ',', '')) + 1) < ?3)
+	`).bind(address, smolId, MAX_MIXTAPE_SMOLS).run()
+	return (result.meta?.changes ?? 0) > 0
+}
+
+/**
+ * Clear the owner's server draft after a successful publish ONLY if it still matches what was
+ * published (so a song added in another tab/device while the POST was in flight is preserved).
+ */
+async function maybeClearPublishedDraft(
+	env: Env,
+	address: string,
+	publishedTitle: string,
+	publishedDesc: string,
+	publishedSmols: string,
+	viewer?: string,
+): Promise<{ draftCleared: boolean; draft: MixtapeDraftView }> {
+	const row = await env.SMOL_D1.prepare(
+		'SELECT Title, Desc, Smols, Updated_At FROM MixtapeDrafts WHERE "Address" = ?1'
+	).bind(address).first<MixtapeDraftRow>()
+	if (!row) return { draftCleared: true, draft: { ...EMPTY_DRAFT_VIEW, Smols: [] } }
+
+	const draftEffectiveTitle = row.Title.trim() || 'Untitled mixtape'
+	const samePayload = row.Smols === publishedSmols
+		&& normalizeMixtapeText(draftEffectiveTitle) === normalizeMixtapeText(publishedTitle)
+		&& normalizeMixtapeText(row.Desc) === normalizeMixtapeText(publishedDesc)
+
+	if (samePayload) {
+		const del = await env.SMOL_D1.prepare(`
+			DELETE FROM MixtapeDrafts
+			WHERE "Address" = ?1 AND Title = ?2 AND Desc = ?3 AND Smols = ?4
+		`).bind(address, row.Title, row.Desc, row.Smols).run()
+		if ((del.meta?.changes ?? 0) > 0) {
+			return { draftCleared: true, draft: { ...EMPTY_DRAFT_VIEW, Smols: [] } }
+		}
+	}
+
+	return { draftCleared: false, draft: await loadMixtapeDraftView(env, address, viewer) }
 }
 
 async function loadMixtapeRow(env: Env, id: string): Promise<MixtapeRow | null> {
@@ -715,6 +853,8 @@ async function revisionConflict(c: Context<HonoEnv>, id: string, address: string
 
 // Owner surfaces never enter a shared cache, whatever the status (auth/validation errors included).
 mixtapes.use('/mine', privateNoStore)
+mixtapes.use('/draft', privateNoStore)
+mixtapes.use('/draft/*', privateNoStore)
 mixtapes.use('*', async (c, next) => (c.req.method === 'GET' || c.req.method === 'HEAD' ? next() : privateNoStore(c, next)))
 
 // Public listing: only non-deleted, Tier-1-public mixtapes, re-derived from live Smols.Public on
@@ -761,6 +901,147 @@ export async function getMyMixtapes(c: Context<HonoEnv, '/mine'>) {
 	return privateJson(c, rows.map((row) => ownerView(row, decisions.get(row.Id), publicSmols)))
 }
 mixtapes.get('/mine', parseAuth, getMyMixtapes)
+
+// ---------------------------------------------------------------------------
+// Server-backed mixtape draft ("shopping cart", one per owner)
+// ---------------------------------------------------------------------------
+
+export async function getMixtapeDraft(c: Context<HonoEnv, '/draft'>) {
+	const sub = requireOwnerSub(c)
+	return privateJson(c, await loadMixtapeDraftView(c.env, sub, catalogViewer(c)))
+}
+mixtapes.get('/draft', parseAuth, getMixtapeDraft)
+
+export async function addMixtapeDraftTrack(c: Context<HonoEnv, '/draft/tracks'>) {
+	const { env } = c
+	const sub = requireOwnerSub(c)
+	const viewer = catalogViewer(c)
+	const body = await readJsonBody(c)
+	const smolId = parseSingleSmolId(body.smolId)
+
+	let insertIndex: number | undefined
+	if (body.index !== undefined && body.index !== null) {
+		if (typeof body.index !== 'number' || !Number.isInteger(body.index) || body.index < 0) {
+			throw new HTTPException(400, { message: 'index must be a non-negative integer' })
+		}
+		insertIndex = body.index
+	}
+
+	const publicRows = await loadPublicSmolRows(env, [smolId], false, viewer)
+	if (!publicRows.has(smolId)) {
+		throw new HTTPException(400, { message: 'Mixtapes can only include public smols' })
+	}
+
+	let added = false
+	if (insertIndex !== undefined) {
+		const existing = await env.SMOL_D1.prepare(
+			'SELECT Smols FROM MixtapeDrafts WHERE "Address" = ?1'
+		).bind(sub).first<{ Smols: string }>()
+		if (!existing) {
+			added = await atomicAppendDraftTrack(env, sub, smolId)
+		} else {
+			const current = parseStoredSmolIds(existing.Smols)
+			if (current.includes(smolId)) {
+				added = false
+			} else if (current.length >= MAX_MIXTAPE_SMOLS) {
+				throw new HTTPException(400, { message: `Max ${MAX_MIXTAPE_SMOLS} smols per mixtape` })
+			} else {
+				const next = [...current]
+				next.splice(Math.min(insertIndex, next.length), 0, smolId)
+				const updated = await env.SMOL_D1.prepare(`
+					UPDATE MixtapeDrafts SET Smols = ?2, Updated_At = CURRENT_TIMESTAMP
+					WHERE "Address" = ?1 AND Smols = ?3
+				`).bind(sub, next.join(','), existing.Smols).run()
+				added = (updated.meta?.changes ?? 0) > 0
+					? true
+					: await atomicAppendDraftTrack(env, sub, smolId)
+			}
+		}
+	} else {
+		added = await atomicAppendDraftTrack(env, sub, smolId)
+	}
+
+	if (!added) {
+		const row = await env.SMOL_D1.prepare(
+			'SELECT Smols FROM MixtapeDrafts WHERE "Address" = ?1'
+		).bind(sub).first<{ Smols: string }>()
+		const stored = row ? parseStoredSmolIds(row.Smols) : []
+		if (!stored.includes(smolId) && stored.length >= MAX_MIXTAPE_SMOLS) {
+			throw new HTTPException(400, { message: `Max ${MAX_MIXTAPE_SMOLS} smols per mixtape` })
+		}
+	}
+
+	const draft = await loadMixtapeDraftView(env, sub, viewer)
+	return privateJson(c, { draft, added })
+}
+mixtapes.post('/draft/tracks', parseAuth, addMixtapeDraftTrack)
+
+export async function removeMixtapeDraftTrack(c: Context<HonoEnv, '/draft/tracks/:smolId'>) {
+	const { env } = c
+	const sub = requireOwnerSub(c)
+	const smolId = parseSingleSmolId(c.req.param('smolId'))
+
+	const [removedResult] = await env.SMOL_D1.batch([
+		env.SMOL_D1.prepare(`
+			UPDATE MixtapeDrafts
+			SET Smols = trim(replace(',' || Smols || ',', ',' || ?2 || ',', ','), ','),
+				Updated_At = CURRENT_TIMESTAMP
+			WHERE "Address" = ?1 AND instr(',' || Smols || ',', ',' || ?2 || ',') > 0
+		`).bind(sub, smolId),
+		env.SMOL_D1.prepare(`
+			DELETE FROM MixtapeDrafts
+			WHERE "Address" = ?1 AND Title = '' AND Desc = '' AND Smols = ''
+		`).bind(sub),
+	])
+
+	const draft = await loadMixtapeDraftView(env, sub, catalogViewer(c))
+	return privateJson(c, { draft, removed: (removedResult?.meta?.changes ?? 0) > 0 })
+}
+mixtapes.delete('/draft/tracks/:smolId', parseAuth, removeMixtapeDraftTrack)
+
+export async function patchMixtapeDraft(c: Context<HonoEnv, '/draft'>) {
+	const { env } = c
+	const sub = requireOwnerSub(c)
+	const body = await readJsonBody(c)
+
+	const hasTitle = body.title !== undefined
+	const hasDesc = body.desc !== undefined
+	const hasSmols = body.smols !== undefined
+	if (!hasTitle && !hasDesc && !hasSmols) {
+		throw new HTTPException(400, { message: 'Nothing to update' })
+	}
+
+	const title = hasTitle ? parseDraftTitle(body.title) : null
+	const desc = hasDesc ? parseDesc(body.desc) : null
+	const smols = hasSmols ? parseRequestedSmolIds(body.smols, { allowEmpty: true }).join(',') : null
+
+	await env.SMOL_D1.batch([
+		env.SMOL_D1.prepare(`
+			INSERT INTO MixtapeDrafts ("Address", Title, Desc, Smols, Updated_At)
+			VALUES (?1, COALESCE(?2, ''), COALESCE(?3, ''), COALESCE(?4, ''), CURRENT_TIMESTAMP)
+			ON CONFLICT ("Address") DO UPDATE SET
+				Title = COALESCE(?2, MixtapeDrafts.Title),
+				Desc = COALESCE(?3, MixtapeDrafts.Desc),
+				Smols = COALESCE(?4, MixtapeDrafts.Smols),
+				Updated_At = CURRENT_TIMESTAMP
+		`).bind(sub, title, desc, smols),
+		env.SMOL_D1.prepare(`
+			DELETE FROM MixtapeDrafts
+			WHERE "Address" = ?1 AND Title = '' AND Desc = '' AND Smols = ''
+		`).bind(sub),
+	])
+
+	const draft = await loadMixtapeDraftView(env, sub, catalogViewer(c))
+	return privateJson(c, { draft })
+}
+mixtapes.patch('/draft', parseAuth, patchMixtapeDraft)
+
+export async function deleteMixtapeDraft(c: Context<HonoEnv, '/draft'>) {
+	const sub = requireOwnerSub(c)
+	await c.env.SMOL_D1.prepare('DELETE FROM MixtapeDrafts WHERE "Address" = ?1').bind(sub).run()
+	return privateJson(c, { cleared: true, draft: { ...EMPTY_DRAFT_VIEW, Smols: [] } })
+}
+mixtapes.delete('/draft', parseAuth, deleteMixtapeDraft)
 
 // Pre-publish / pre-edit preview. Tier 1 ONLY: zero inference, zero writes, zero purges.
 export async function checkMixtapeUniqueness(c: Context<HonoEnv, '/check-uniqueness'>) {
@@ -895,7 +1176,14 @@ interface ClaimedClassification {
  * decision once that claim is finalized, otherwise the retryable pending response. Never the
  * superseded attempt's own, possibly stale, classification.
  */
-async function currentClaimResponse(c: Context<HonoEnv>, sub: string, key: string, mixtapeId: string, status: 200 | 201): Promise<Response | null> {
+async function currentClaimResponse(
+	c: Context<HonoEnv>,
+	sub: string,
+	key: string,
+	mixtapeId: string,
+	status: 200 | 201,
+	clearDraft?: { title: string; desc: string; smols: string },
+): Promise<Response | null> {
 	const claim = await c.env.SMOL_D1.prepare('SELECT Finalized FROM MixtapeRetryClaim WHERE Retry_Key = ?1 AND Mixtape_Id = ?2')
 		.bind(key, mixtapeId).first<{ Finalized: number }>()
 	if (claim && claim.Finalized !== CLAIM_FINALIZED) return createPending(c)
@@ -905,7 +1193,10 @@ async function currentClaimResponse(c: Context<HonoEnv>, sub: string, key: strin
 	const row = rows.find((candidate) => candidate.Id === mixtapeId)
 	if (!claim || !row || await rowRetryKey(row) !== key) return null
 	const decision = (await deriveDecisions(rows, publicSmols)).decisions.get(mixtapeId)!
-	return privateJson(c, { ...writeReceipt(row, decision), deduplicated: status === 200 }, status)
+	const cleared = clearDraft
+		? await maybeClearPublishedDraft(c.env, sub, clearDraft.title, clearDraft.desc, clearDraft.smols, catalogViewer(c))
+		: null
+	return privateJson(c, { ...writeReceipt(row, decision), deduplicated: status === 200, ...(cleared ?? {}) }, status)
 }
 
 function createConflict(c: Context<HonoEnv>, id?: string) {
@@ -961,11 +1252,13 @@ export async function createMixtape(c: Context<HonoEnv, '/'>) {
 	const title = parseTitle(body.title)
 	const desc = parseDesc(body.desc)
 	const smolIds = parseRequestedSmolIds(body.smols)
+	const clearDraft = body.clearDraft === true
 	const publicSmolRows = await loadPublicSmolRows(env, smolIds)
 	if (publicSmolRows.size !== smolIds.length) {
 		throw new HTTPException(400, { message: 'Mixtapes can only include public smols' })
 	}
 	const smolsString = smolIds.join(',')
+	const clearDraftSpec = clearDraft ? { title, desc, smols: smolsString } : undefined
 
 	// Idempotent exact retry (double-tap / flaky network / simultaneous POSTs) within 15 minutes.
 	// Claim the normalized retry identity and insert the row in ONE batch: whoever holds the claim
@@ -1008,17 +1301,23 @@ export async function createMixtape(c: Context<HonoEnv, '/'>) {
 			env.SMOL_D1.prepare(BUMP_EPOCH_SQL),
 		])
 
-		if (results[3]?.meta?.changes === 1) {
+		// D1's meta.changes includes trigger writes (trg_mixtape_member_insert), so inserting 1
+		// Mixtapes row with N songs reports 1 + N changes, never 1. Id is PRIMARY KEY so > 0 means
+		// this request won the claim and inserted its row.
+		if ((results[3]?.meta?.changes ?? 0) > 0) {
 			return await afterCommit(c, [id], async (purgeIds) => {
 				const { cohort, outcome } = await classifyClaimedCreate(env, sub, key, id, token)
 				cohort.changedIds.forEach((changed) => purgeIds.add(changed))
 				// Never report a classification that never committed; the row stays recoverable.
 				if (outcome === 'not_committed') return createPending(c)
 				if (outcome === 'conflict') return createConflict(c, id)
-				if (outcome === 'superseded') return await currentClaimResponse(c, sub, key, id, 201) ?? createConflict(c, id)
+				if (outcome === 'superseded') return await currentClaimResponse(c, sub, key, id, 201, clearDraftSpec) ?? createConflict(c, id)
 				const view = cohortView(cohort, id)
 				if (!view) return createConflict(c, id)
-				return privateJson(c, { ...writeReceipt(view.row, view.decision), deduplicated: false }, 201)
+				const cleared = clearDraft
+					? await maybeClearPublishedDraft(env, sub, title, desc, smolsString, catalogViewer(c))
+					: null
+				return privateJson(c, { ...writeReceipt(view.row, view.decision), deduplicated: false, ...(cleared ?? {}) }, 201)
 			})
 		}
 
@@ -1050,7 +1349,7 @@ export async function createMixtape(c: Context<HonoEnv, '/'>) {
 					break
 				}
 				if (recovery.outcome === 'superseded') {
-					const current = await currentClaimResponse(c, sub, key, recoveredId, 200)
+					const current = await currentClaimResponse(c, sub, key, recoveredId, 200, clearDraftSpec)
 					if (current) return current
 					conflictId = recoveredId
 					cohort = null
@@ -1081,7 +1380,10 @@ export async function createMixtape(c: Context<HonoEnv, '/'>) {
 		const decisions = snapshot.decisions ?? (await deriveDecisions(snapshot.rows, snapshot.publicSmols)).decisions
 		const decision = decisions.get(row.Id)
 		if (!decision) continue
-		return privateJson(c, { ...writeReceipt(row, decision), deduplicated: true })
+		const cleared = clearDraft
+			? await maybeClearPublishedDraft(env, sub, title, desc, smolsString, catalogViewer(c))
+			: null
+		return privateJson(c, { ...writeReceipt(row, decision), deduplicated: true, ...(cleared ?? {}) })
 	}
 	return createConflict(c, conflictId)
 }
@@ -1233,7 +1535,9 @@ async function updateMixtape(c: Context<HonoEnv>, mode: 'put' | 'patch') {
 		`).bind(title, desc, smols, id, sub, row.Revision),
 		env.SMOL_D1.prepare(BUMP_EPOCH_SQL),
 	])
-	if (updated?.meta?.changes !== 1) {
+	// D1's meta.changes includes trigger writes (trg_mixtape_member_update), so changing Smols
+	// reports 1 + oldCount + newCount changes. Id is PRIMARY KEY so 0 means a revision conflict.
+	if ((updated?.meta?.changes ?? 0) === 0) {
 		return await revisionConflict(c, id, sub)
 	}
 

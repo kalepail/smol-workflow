@@ -214,6 +214,7 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 		guarded(`DELETE FROM Likes WHERE (Address = ?1 OR Id IN (${unminted}))`),
 		guarded(`DELETE FROM Playlists WHERE Id IN (${unminted})`),
 		guarded('DELETE FROM MixtapeRetryClaim WHERE Mixtape_Id IN (SELECT Id FROM Mixtapes WHERE Address = ?1)'),
+		guarded('DELETE FROM MixtapeDrafts WHERE "Address" = ?1'),
 		guarded('DELETE FROM Mixtapes WHERE Address = ?1'),
 		guarded('DELETE FROM DevicePushTokens WHERE address = ?1'),
 		guarded('DELETE FROM BlockedUsers WHERE (blocker_address = ?1 OR blocked_address = ?1)'),

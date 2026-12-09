@@ -28,6 +28,7 @@ const FIXTURE = JSON.parse(readFileSync(new URL('./fixtures/mixtapes-live-18.jso
 }
 const MIGRATION_0002 = readFileSync(new URL('../migrations/0002_mixtapes_lifecycle.sql', import.meta.url), 'utf8')
 const MIGRATION_0003 = readFileSync(new URL('../migrations/0003_storage_query_optimization.sql', import.meta.url), 'utf8')
+const MIGRATION_0007 = readFileSync(new URL('../migrations/0007_mixtape_drafts.sql', import.meta.url), 'utf8')
 const SCHEMA_SQL = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
 
 const byId = (id: string) => FIXTURE.mixtapes.find((m) => m.Id === id)!
@@ -121,6 +122,7 @@ function buildHarness(options: { ai?: AiHandler; aiEnabled?: string; seed?: numb
 	for (const m of seededShuffle(FIXTURE.mixtapes, options.seed ?? 7)) insertMixtape.run(m.Id, m.Title, m.Desc, m.Smols, m.Address, m.Created_At)
 	db.exec(MIGRATION_0002)
 	db.exec(MIGRATION_0003)
+	db.exec(MIGRATION_0007)
 	db.exec('CREATE TABLE Users (Username TEXT NOT NULL, Address TEXT NOT NULL)')
 	db.exec(readFileSync(new URL('../migrations/0005_ios_native.sql', import.meta.url), 'utf8'))
 
@@ -1708,4 +1710,158 @@ test('a warm pre-deploy edge entry that still carries CORS/Vary headers is strip
 
 	const allowed = await h.send('/mixtapes', { origin: 'https://smol.xyz' })
 	assert.equal(allowed.headers.get('Access-Control-Allow-Origin'), 'https://smol.xyz', 'cors() re-adds the correct origin on a hit')
+})
+
+test('D1 trigger-inflated meta.changes (MixtapeMember triggers) never breaks POST /mixtapes or PUT/PATCH track edits', async () => {
+	const h = buildHarness()
+
+	// Verify the D1 harness itself counts trigger writes in meta.changes (like real Cloudflare D1).
+	const probeInsert = await h.env.SMOL_D1.prepare(
+		'INSERT INTO Mixtapes (Id, Title, Desc, Smols, "Address", Updated_At, Visibility, Revision) VALUES (?1, ?2, ?3, ?4, ?5, CURRENT_TIMESTAMP, \'public\', 1)'
+	).bind('probe-trigger-id', 'Probe', '', [SYN(20), SYN(21), SYN(22)].join(','), OTHER_OWNER).run()
+	assert.equal(probeInsert.meta.changes, 4, '1 Mixtapes row + 3 MixtapeMember trigger rows')
+
+	const probeUpdate = await h.env.SMOL_D1.prepare(
+		'UPDATE Mixtapes SET Smols = ?1, Revision = Revision + 1 WHERE Id = ?2'
+	).bind([SYN(20), SYN(21), SYN(22), SYN(23)].join(','), 'probe-trigger-id').run()
+	assert.equal(probeUpdate.meta.changes, 8, '1 Mixtapes row + 3 deleted + 4 inserted MixtapeMember rows')
+
+	// POST /mixtapes with 6 songs must finalize immediately as 201 (never 503 create_pending).
+	const smols = [SYN(1), SYN(2), SYN(3), SYN(4), SYN(5), SYN(6)]
+	const created = await h.json('/mixtapes', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { title: 'Saran Wrap Christmas Ball', desc: '', smols },
+	})
+	assert.equal(created.status, 201)
+	assert.equal(created.body.deduplicated, false)
+	assert.equal(claimRow(h, created.body.id)!.Finalized, 1, 'claim finalized on first create')
+
+	// PUT and PATCH changing Smols must succeed (never false 409 revision_conflict).
+	const putRes = await h.json(`/mixtapes/${created.body.id}`, {
+		method: 'PUT',
+		as: NEW_OWNER,
+		body: { title: 'Saran Wrap Christmas Ball', desc: '', smols: [...smols, SYN(7)], expectedRevision: 1 },
+	})
+	assert.equal(putRes.status, 200)
+	assert.equal(putRes.body.revision, 2)
+
+	const patchRes = await h.json(`/mixtapes/${created.body.id}`, {
+		method: 'PATCH',
+		as: NEW_OWNER,
+		body: { smols: [SYN(1), SYN(2), SYN(3)], expectedRevision: 2 },
+	})
+	assert.equal(patchRes.status, 200)
+	assert.equal(patchRes.body.revision, 3)
+})
+
+test('server mixtape draft cart: atomic add/remove, partial PATCH, private flagging, clearDraft on publish', async () => {
+	const h = buildHarness()
+
+	// Signed-out requests are rejected (401) with private no-store headers.
+	const unauth = await h.send('/mixtapes/draft')
+	assert.equal(unauth.status, 401)
+	assert.equal(unauth.headers.get('Cache-Control'), 'private, no-store')
+
+	// Empty cart for a fresh owner.
+	const initial = await h.json('/mixtapes/draft', { as: NEW_OWNER })
+	assert.equal(initial.status, 200)
+	assert.deepEqual(initial.body, { Title: '', Desc: '', Smols: [], Updated_At: null })
+
+	// Private tracks are rejected on add.
+	const priv = await h.json('/mixtapes/draft/tracks', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { smolId: PRIVATE_SYN },
+	})
+	assert.equal(priv.status, 400)
+
+	// Atomic adds append without clobbering and dedupe cleanly.
+	const add1 = await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(1) } })
+	assert.equal(add1.status, 200)
+	assert.equal(add1.body.added, true)
+	assert.deepEqual(add1.body.draft.Smols.map((s: any) => s.Id), [SYN(1)])
+
+	const add2 = await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(2) } })
+	assert.equal(add2.body.added, true)
+	assert.deepEqual(add2.body.draft.Smols.map((s: any) => s.Id), [SYN(1), SYN(2)])
+
+	const dupe = await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(1) } })
+	assert.equal(dupe.status, 200)
+	assert.equal(dupe.body.added, false)
+	assert.deepEqual(dupe.body.draft.Smols.map((s: any) => s.Id), [SYN(1), SYN(2)])
+
+	// Partial PATCH updates title/desc without touching Smols (and vice versa).
+	const titled = await h.json('/mixtapes/draft', {
+		method: 'PATCH',
+		as: NEW_OWNER,
+		body: { title: 'Road Trip' },
+	})
+	assert.equal(titled.status, 200)
+	assert.equal(titled.body.draft.Title, 'Road Trip')
+	assert.deepEqual(titled.body.draft.Smols.map((s: any) => s.Id), [SYN(1), SYN(2)])
+
+	const described = await h.json('/mixtapes/draft', {
+		method: 'PATCH',
+		as: NEW_OWNER,
+		body: { desc: 'Late night drive' },
+	})
+	assert.equal(described.body.draft.Title, 'Road Trip')
+	assert.equal(described.body.draft.Desc, 'Late night drive')
+
+	// Remove and Undo re-insert at original index.
+	const removed = await h.json(`/mixtapes/draft/tracks/${SYN(1)}`, { method: 'DELETE', as: NEW_OWNER })
+	assert.equal(removed.status, 200)
+	assert.equal(removed.body.removed, true)
+	assert.deepEqual(removed.body.draft.Smols.map((s: any) => s.Id), [SYN(2)])
+
+	const reinserted = await h.json('/mixtapes/draft/tracks', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { smolId: SYN(1), index: 0 },
+	})
+	assert.equal(reinserted.body.added, true)
+	assert.deepEqual(reinserted.body.draft.Smols.map((s: any) => s.Id), [SYN(1), SYN(2)])
+
+	// Isolated per owner.
+	const other = await h.json('/mixtapes/draft', { as: OTHER_OWNER })
+	assert.deepEqual(other.body.Smols, [])
+
+	// A track flipped private after being added still appears with Public = 0 so the UI can flag it.
+	h.write('UPDATE Smols SET Public = 0 WHERE Id = ?', SYN(2))
+	const withPrivate = await h.json('/mixtapes/draft', { as: NEW_OWNER })
+	assert.deepEqual(
+		withPrivate.body.Smols.map((s: any) => [s.Id, s.Public]),
+		[[SYN(1), 1], [SYN(2), 0]],
+	)
+	h.write('UPDATE Smols SET Public = 1 WHERE Id = ?', SYN(2))
+
+	// Publish with clearDraft: true clears the server draft when payload matches.
+	const published = await h.json('/mixtapes', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { title: 'Road Trip', desc: 'Late night drive', smols: [SYN(1), SYN(2)], clearDraft: true },
+	})
+	assert.equal(published.status, 201)
+	assert.equal(published.body.draftCleared, true)
+	assert.deepEqual(published.body.draft.Smols, [])
+
+	// Publish with clearDraft: true preserves the draft if another tab added a song meanwhile.
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(3) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(4) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(5) } })
+	const pubKept = await h.json('/mixtapes', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { title: 'Untitled mixtape', desc: '', smols: [SYN(3), SYN(4)], clearDraft: true },
+	})
+	assert.equal(pubKept.status, 201)
+	assert.equal(pubKept.body.draftCleared, false)
+	assert.deepEqual(pubKept.body.draft.Smols.map((s: any) => s.Id), [SYN(3), SYN(4), SYN(5)])
+
+	// Discard clears the server cart.
+	const discarded = await h.json('/mixtapes/draft', { method: 'DELETE', as: NEW_OWNER })
+	assert.equal(discarded.status, 200)
+	assert.equal(discarded.body.cleared, true)
+	assert.deepEqual((await h.json('/mixtapes/draft', { as: NEW_OWNER })).body.Smols, [])
 })

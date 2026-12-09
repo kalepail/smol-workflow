@@ -763,14 +763,20 @@ export function createSqliteD1(db: DatabaseSync) {
 			stats.statements.push(this.sql)
 			const statement = db.prepare(this.sql)
 			const args = normalize(this.args)
+			// Cloudflare D1 reports meta.changes as the total_changes() delta (including trigger
+			// writes), while SQLite's SQL changes() function inside a subsequent batch statement
+			// stays untouched by SELECTs. Mirror that so trigger-backed routes are tested faithfully.
+			const before = (db.prepare('SELECT total_changes() AS n').get() as { n: number }).n
 			const results = statement.columns().length ? statement.all(...args) : []
-			const result = statement.columns().length
-				? db.prepare('SELECT changes() AS changes, last_insert_rowid() AS lastInsertRowid').get() as { changes: number; lastInsertRowid: number }
-				: statement.run(...args)
+			const runResult = statement.columns().length ? null : statement.run(...args)
+			const after = db.prepare('SELECT total_changes() AS n, last_insert_rowid() AS lastInsertRowid').get() as { n: number; lastInsertRowid: number }
 			return {
 				success: true,
 				results: results.map((row) => plain(row)),
-				meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) },
+				meta: {
+					changes: Number(after.n) - Number(before),
+					last_row_id: Number(runResult ? runResult.lastInsertRowid : after.lastInsertRowid),
+				},
 			}
 		}
 
