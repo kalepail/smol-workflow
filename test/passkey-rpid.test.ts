@@ -9,6 +9,7 @@ import {
 	resolvePasskeyVerificationTarget,
 	verifyRegistration,
 } from '../src/passkey'
+import { parseExtraSmolOrigins } from '../src/utils/cors'
 
 import { buildCosePublicKeyFromSpki, buildMockRegistrationResponse, buildMockAuthenticationResponse } from './helpers/passkeys'
 
@@ -169,5 +170,32 @@ test('verifyRegistration and WebAuthn authentication accept smol.xyz RP ID on no
 	await assert.rejects(
 		() => verifyRegistration('https://evil.smol.xyz', evilOriginReg),
 		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 400
+	)
+})
+
+test('extraOrigins allows configured *.smol.xyz preview subdomains with smol.xyz RP ID and rejects non-smol hosts', () => {
+	const parsed = parseExtraSmolOrigins(
+		'https://radio.smol.xyz, https://evil.com, https://smol.xyz.evil.com, http://radio.smol.xyz, https://radio.smol.xyz:8443',
+	)
+	assert.deepEqual(parsed, ['https://radio.smol.xyz'])
+
+	assert.deepEqual(
+		resolvePasskeyVerificationTarget('https://radio.smol.xyz', { extraOrigins: parsed }),
+		{
+			expectedOrigin: 'https://radio.smol.xyz',
+			expectedRPID: ['smol.xyz', 'radio.smol.xyz'],
+		},
+	)
+
+	// Unlisted subdomain remains rejected even when extraOrigins is provided
+	assert.throws(
+		() => resolvePasskeyVerificationTarget('https://evil.smol.xyz', { extraOrigins: parsed }),
+		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 400,
+	)
+
+	// Non-smol origin passed directly into extraOrigins is still rejected
+	assert.throws(
+		() => resolvePasskeyVerificationTarget('https://evil.com', { extraOrigins: ['https://evil.com'] }),
+		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 400,
 	)
 })

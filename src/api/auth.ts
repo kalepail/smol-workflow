@@ -17,6 +17,7 @@ import {
 } from '../passkey'
 import { bytesEqual } from '../utils/bytes'
 import { AUTH_ORIGIN, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
+import { parseExtraSmolOrigins } from '../utils/cors'
 import { assertActiveAccount } from '../utils/account-status'
 import { privateNoStore, readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
@@ -159,12 +160,17 @@ auth.post('/login', async (c) => {
 	}
 
 	const allowLocalhost = env.ALLOW_LOCALHOST_ORIGINS === 'true'
+	const extraSmolOrigins = parseExtraSmolOrigins(env.EXTRA_CORS_ORIGINS)
+	const allowedBoundOrigins = [AUTH_ORIGIN, ...extraSmolOrigins]
 	async function prepareLoginChallenge(purpose: 'signup' | 'signin', subject: string) {
 		const proof = await prepareAuthChallenge(env.SMOL_D1, response, { purpose, channel: 'web', subject }, {
 			challengeId: body.challengeId,
 			allowLegacy: env.LOGIN_CHALLENGE_MODE !== 'enforce',
 		})
-		if (proof.bound && host !== AUTH_ORIGIN && !host?.startsWith(AUTH_ORIGIN + '/')) {
+		const originAllowed = allowedBoundOrigins.some(
+			(allowed) => host === allowed || host?.startsWith(allowed + '/'),
+		)
+		if (proof.bound && !originAllowed) {
 			throw new HTTPException(400, { message: 'Passkey origin does not match this domain' })
 		}
 		return proof
@@ -205,6 +211,7 @@ auth.post('/login', async (c) => {
 			const proof = await prepareLoginChallenge('signup', contractId)
 			await verifyRegistration(host, response as RegistrationResponseJSON, {
 				allowLocalhost,
+				extraOrigins: extraSmolOrigins,
 				expectedKeyId: normalizedKeyId.canonical,
 				expectedChallenge: proof.challenge,
 			})
@@ -264,12 +271,12 @@ auth.post('/login', async (c) => {
 				if (!proof.bound || !canonical || canonical !== user.Key_Id || derivePasskeyKitContractId(canonical) !== contractId) {
 					throw new HTTPException(400, { message: 'A bound challenge for the original passkey is required' })
 				}
-				await verifyStoredPasskey(canonical, user.Passkey_Public_Key, response, proof.challenge)
+				await verifyStoredPasskey(canonical, user.Passkey_Public_Key, response, proof.challenge, allowedBoundOrigins)
 				verifiedKeyId = canonical
 			} else {
 				await verifyAuthentication(
 					host, keyId, contractId, response as AuthenticationResponseJSON, env.RPC_URL, protocol, env.KALE_WORKER,
-					{ allowLocalhost, expectedChallenge: proof.challenge },
+					{ allowLocalhost, extraOrigins: extraSmolOrigins, expectedChallenge: proof.challenge },
 				)
 				verifiedKeyId = keyId
 			}

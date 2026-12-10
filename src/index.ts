@@ -20,6 +20,7 @@ import mint from './api/mint'
 import chain from './api/chain'
 import { image, song, video } from './api/media'
 import search from './api/search'
+import radio from './api/radio'
 import artists from './api/artists'
 import quota, { quotaAdmin } from './api/quota'
 import plays from './api/plays'
@@ -56,7 +57,12 @@ app.use('/v1/ios/*', privateNoStore, async (c, next) => {
 app.use(
 	'*',
 	cors({
-		origin: (origin, c) => allowedCorsOrigin(origin, c.env?.ALLOW_LOCALHOST_ORIGINS === 'true'),
+		origin: (origin, c) =>
+			allowedCorsOrigin(
+				origin,
+				c.env?.ALLOW_LOCALHOST_ORIGINS === 'true',
+				(c.env as { EXTRA_CORS_ORIGINS?: string } | undefined)?.EXTRA_CORS_ORIGINS
+			),
 		credentials: true,
 		exposeHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'ETag', 'Retry-After'],
 	})
@@ -73,6 +79,7 @@ app.route('/song', song)
 app.route('/image', image)
 app.route('/video', video)
 app.route('/search', search)
+app.route('/radio', radio)
 app.route('/artists', artists)
 app.route('/quota', quota)
 app.route('/admin', quotaAdmin)

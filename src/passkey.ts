@@ -31,6 +31,7 @@ export interface PasskeyVerificationTarget<Origin extends string | string[] = st
 
 export interface PasskeyOriginOptions {
     allowLocalhost?: boolean;
+    extraOrigins?: string[];
     expectedChallenge?: string;
     requireUserVerification?: boolean;
 }
@@ -134,8 +135,14 @@ export function resolvePasskeyVerificationTarget(
     }
 
     const hostname = url.hostname.toLowerCase();
+    const extraOriginSet = options.extraOrigins?.length
+        ? new Set(options.extraOrigins.map((origin) => origin.toLowerCase()))
+        : null;
+    const isApprovedSmolHost =
+        APPROVED_SMOL_RP_HOST_SET.has(hostname) ||
+        Boolean(extraOriginSet?.has(url.origin.toLowerCase()) && hostname.endsWith(`.${ROOT_SMOL_RP_ID}`));
 
-    if (url.protocol === 'https:' && url.port === '' && APPROVED_SMOL_RP_HOST_SET.has(hostname)) {
+    if (url.protocol === 'https:' && url.port === '' && isApprovedSmolHost) {
         const expectedRPID = hostname === ROOT_SMOL_RP_ID
             ? [ROOT_SMOL_RP_ID]
             : [ROOT_SMOL_RP_ID, hostname];
