@@ -12,6 +12,7 @@ import {
 	createMockExecutionContext,
 	installCloudflareStubs,
 	type CloudflareStubHandle,
+	mockD1Batch,
 } from './helpers/harness'
 
 let stubs: CloudflareStubHandle
@@ -236,10 +237,11 @@ test('GET/HEAD /video/v1/:smolId/:musicId.mp4 persists to R2, coalesces cold hit
 			prepare(sql: string) {
 				return {
 					bind() {
-						return { first: async () => sql.includes('FROM ContentModeration') ? null : d1Row, run: async () => ({ success: true }) }
+						return { sql, first: async () => /FROM (ContentModeration|BlockedUsers)/.test(sql) ? null : d1Row, run: async () => ({ success: true }) }
 					},
 				}
 			},
+			batch: mockD1Batch,
 		},
 	} as unknown as Env
 
@@ -376,13 +378,15 @@ test('oversized MP3 (>9 MiB) returns 422 on head check without reading MP3 body,
 				return {
 					bind() {
 						return {
-							first: async () => sql.includes('FROM ContentModeration') ? null
+							sql,
+							first: async () => /FROM (ContentModeration|BlockedUsers)/.test(sql) ? null
 								: ({ Id: smolId, Title: 'Long Song', Public: 1, Song_1: bigSong, Song_2: null }),
 							run: async () => ({ success: true }),
 						}
 					},
 				}
 			},
+			batch: mockD1Batch,
 		},
 	} as unknown as Env
 

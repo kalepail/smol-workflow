@@ -28,7 +28,7 @@ import { processSearchQueue, processSearchDLQ, runSearchBackfillCron } from './u
 import { allowedCorsOrigin } from './utils/cors'
 import { pruneAuthRecords } from './utils/auth-prune'
 import { pruneExpiredMintBatchStatus } from './utils/mint-status-prune'
-import { runAccountDeletionCleanup } from './utils/account-deletion'
+import { drainAccountDeletionCleanup } from './utils/account-deletion'
 
 export const app = new Hono<HonoEnv>()
 
@@ -111,7 +111,7 @@ const handler = {
 	},
 	scheduled: (_controller, env, ctx) => {
 		ctx.waitUntil(runSearchBackfillCron(env))
-		ctx.waitUntil(runAccountDeletionCleanup(env).catch((error) => console.warn('Account deletion cleanup failed:', error)))
+		ctx.waitUntil(drainAccountDeletionCleanup(env).catch((error) => console.warn('Account deletion cleanup failed:', error)))
 		const now = Date.now()
 		ctx.waitUntil(env.SMOL_D1.batch([
 			env.SMOL_D1.prepare('DELETE FROM PlayReceipts WHERE expires_at <= ?').bind(now),

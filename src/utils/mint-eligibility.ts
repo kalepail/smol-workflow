@@ -8,6 +8,7 @@ import type {
 	MintPrefixResolution,
 } from '../quota-do'
 import { isWorkflowNotFoundError } from './workflow-errors'
+import { catalogFilter } from './moderation'
 
 /** Singleton `UserQuotaDO` that holds the atomic 12-hex asset-code prefix locks. */
 export const MINT_PREFIX_LOCK_OBJECT = 'mint-prefix-locks'
@@ -35,8 +36,6 @@ export const MINT_ADMISSION_LEASE_MS = 120_000
 export const HISTORICAL_DELETED_MINT_PREFIXES: ReadonlySet<string> = Object.freeze(new Set([
 	'c9a369e2aef3',
 ]))
-
-const D1_IN_CHUNK_SIZE = 90
 
 export type MintIneligibleCode =
 	| 'not_found'
@@ -74,33 +73,30 @@ export interface MintFacts {
 	mintedByPrefix: Map<string, string[]>
 }
 
-function chunks<T>(values: readonly T[]): T[][] {
-	const out: T[][] = []
-	for (let i = 0; i < values.length; i += D1_IN_CHUNK_SIZE) out.push(values.slice(i, i + D1_IN_CHUNK_SIZE))
-	return out
-}
-
-/** One read of every fact the mint decision depends on. Used at admission and again before signing. */
+/**
+ * One read of every fact the mint decision depends on. Used at admission and again before signing.
+ * A held or removed song is omitted (`not_found`), while every minted prefix holder still counts.
+ */
 export async function readMintFacts(env: Env, ids: readonly string[]): Promise<MintFacts> {
 	const rows = new Map<string, MintRow>()
 	const mintedByPrefix = new Map<string, string[]>()
-	for (const chunk of chunks(ids)) {
-		const placeholders = chunk.map(() => '?').join(', ')
-		const { results } = await env.SMOL_D1.prepare(
-			`SELECT Id, "Address" AS Address, Public, Mint_Token, Mint_Amm FROM Smols WHERE Id IN (${placeholders})`
-		).bind(...chunk).all<MintRow>()
-		for (const row of results ?? []) rows.set(row.Id, row)
-
-		const prefixes = chunk.map((id) => id.slice(0, 12))
-		const { results: minted } = await env.SMOL_D1.prepare(
-			`SELECT Id FROM Smols WHERE substr(Id, 1, 12) IN (${placeholders})
-				AND (Mint_Token IS NOT NULL OR Mint_Amm IS NOT NULL)`
-		).bind(...prefixes).all<{ Id: string }>()
-		for (const { Id } of minted ?? []) {
-			const holders = mintedByPrefix.get(Id.slice(0, 12)) ?? []
-			if (!holders.includes(Id)) holders.push(Id)
-			mintedByPrefix.set(Id.slice(0, 12), holders)
-		}
+	if (!ids.length) return { rows, mintedByPrefix }
+	const [requested, minted] = await env.SMOL_D1.batch([
+		env.SMOL_D1.prepare(`
+			SELECT Id, "Address" AS Address, Public, Mint_Token, Mint_Amm FROM Smols
+			WHERE Id IN (SELECT value FROM json_each(?1)) AND ${catalogFilter('Smols').sql}
+		`).bind(JSON.stringify([...new Set(ids)])),
+		// Served by idx_smols_minted_prefix, whose partial predicate is exactly the minted test below.
+		env.SMOL_D1.prepare(`
+			SELECT Id FROM Smols WHERE substr(Id, 1, 12) IN (SELECT value FROM json_each(?1))
+				AND (Mint_Token IS NOT NULL OR Mint_Amm IS NOT NULL)
+		`).bind(JSON.stringify([...new Set(ids.map((id) => id.slice(0, 12)))])),
+	]) as [D1Result<MintRow>, D1Result<{ Id: string }>]
+	for (const row of requested.results ?? []) rows.set(row.Id, row)
+	for (const { Id } of minted.results ?? []) {
+		const holders = mintedByPrefix.get(Id.slice(0, 12)) ?? []
+		if (!holders.includes(Id)) holders.push(Id)
+		mintedByPrefix.set(Id.slice(0, 12), holders)
 	}
 	return { rows, mintedByPrefix }
 }

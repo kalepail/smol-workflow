@@ -1,5 +1,6 @@
 import { HTTPException } from 'hono/http-exception'
 import { deriveDecisions, parseStoredSmolIds, type MixtapeVisibilityRow } from '../api/mixtapes'
+import { catalogFilter } from './moderation'
 
 export const MAX_TARGET_TRACKS = 100
 export type TrackTarget = { mixtapeId: string; revision?: string } | { trackIds: string[] }
@@ -59,6 +60,8 @@ const BATCHES_SQL = `
 	WHERE b."Address" = ?2
 `
 const TRACK_ROW_SQL = `json_object('Id', s.Id, 'Mint_Token', s.Mint_Token, 'Mint_Amm', s.Mint_Amm)`
+/** Held or removed content is never a chain or mint target, matching the catalog. The cohort stays unfiltered like the catalog's. */
+const MODERATION_SQL = (alias: string) => catalogFilter(alias).sql
 
 type TargetRecord = {
 	Tracks: string
@@ -77,7 +80,7 @@ export async function readChainTarget(env: Env, target: TrackTarget | undefined,
 		WITH target AS (
 			SELECT Id, "Address" FROM Mixtapes
 			WHERE Id = ?3 AND Deleted_At IS NULL AND Visibility != 'deleted'
-				AND (Visibility = 'public' OR "Address" = ?2)
+				AND (Visibility = 'public' OR "Address" = ?2) AND ${MODERATION_SQL('Mixtapes')}
 		), cohort AS MATERIALIZED (
 			SELECT m.* FROM target t CROSS JOIN Mixtapes m ON m."Address" = t."Address"
 			WHERE m.Deleted_At IS NULL AND m.Visibility != 'deleted'
@@ -89,10 +92,10 @@ export async function readChainTarget(env: Env, target: TrackTarget | undefined,
 				'Visibility', Visibility, 'Revision', Revision)) FROM cohort) AS Cohort,
 			(SELECT json_group_array(DISTINCT s.Id)
 				FROM cohort c CROSS JOIN MixtapeMember m ON m.mix_id = c.Id
-				CROSS JOIN Smols s ON s.Id = m.smol_id WHERE +s.Public = 1) AS PublicIds,
+				CROSS JOIN Smols s ON s.Id = m.smol_id WHERE +s.Public = 1 AND ${MODERATION_SQL('s')}) AS PublicIds,
 			(SELECT json_group_array(${TRACK_ROW_SQL})
 				FROM target t CROSS JOIN MixtapeMember m ON m.mix_id = t.Id
-				CROSS JOIN Smols s ON s.Id = m.smol_id WHERE +s.Public = 1) AS Tracks,
+				CROSS JOIN Smols s ON s.Id = m.smol_id WHERE +s.Public = 1 AND ${MODERATION_SQL('s')}) AS Tracks,
 			(${BATCHES_SQL}) AS Batches
 	` : `
 		WITH batches(body) AS MATERIALIZED (${BATCHES_SQL}), requested AS (
@@ -104,7 +107,7 @@ export async function readChainTarget(env: Env, target: TrackTarget | undefined,
 			SELECT Id FROM requested GROUP BY Id ORDER BY min(pos) LIMIT 101
 		)
 		SELECT (SELECT json_group_array(${TRACK_ROW_SQL}) FROM ordered r
-			CROSS JOIN Smols s ON s.Id = r.Id WHERE +s.Public = 1 OR s."Address" = ?2) AS Tracks,
+			CROSS JOIN Smols s ON s.Id = r.Id WHERE (+s.Public = 1 OR s."Address" = ?2) AND ${MODERATION_SQL('s')}) AS Tracks,
 			(SELECT * FROM batches) AS Batches,
 			(SELECT json_group_array(Id) FROM ordered) AS Requested
 	`

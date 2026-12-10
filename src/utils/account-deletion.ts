@@ -99,8 +99,14 @@ async function cleanJob(env: Env, job: CleanupJob, lease: string): Promise<{ tag
 	return { tags: [...tags, ...await playlistCacheTags(data.playlists ?? [])] }
 }
 
-/** The request drains due work immediately. The scheduled handler retries interrupted or failed jobs. */
-export async function runAccountDeletionCleanup(env: Env, receiptId?: string, nowMs = Date.now()) {
+/** Jobs claimed per page. A full page means more due work may remain. */
+export const ACCOUNT_DELETION_CLEANUP_PAGE = 20
+
+/**
+ * The request drains due work immediately. The scheduled handler retries interrupted or failed jobs.
+ * Returns how many jobs this page claimed.
+ */
+export async function runAccountDeletionCleanup(env: Env, receiptId?: string, nowMs = Date.now()): Promise<number> {
 	const db = env.SMOL_D1
 	const now = new Date(nowMs).toISOString()
 	const lease = new Date(nowMs + 5 * 60_000).toISOString()
@@ -108,10 +114,10 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 		UPDATE AccountDeletionCleanup SET next_attempt_at = ?1 WHERE (receipt_id, kind, target_id) IN (
 			SELECT receipt_id, kind, target_id FROM AccountDeletionCleanup
 			WHERE next_attempt_at <= ?2 AND (?3 IS NULL OR receipt_id = ?3)
-			ORDER BY next_attempt_at, kind LIMIT 20
+			ORDER BY next_attempt_at, kind LIMIT ?4
 		) RETURNING receipt_id, kind, target_id, data,
 			(SELECT deleted_at FROM AccountDeletionReceipts WHERE id = receipt_id) AS deleted_at
-	`).bind(lease, now, receiptId ?? null).all<CleanupJob>()
+	`).bind(lease, now, receiptId ?? null, ACCOUNT_DELETION_CLEANUP_PAGE).all<CleanupJob>()
 	const completed = (await Promise.all(claim.results.map(async (job) => {
 		try {
 			return { job, ...await cleanJob(env, job, lease) }
@@ -120,10 +126,10 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 			return null
 		}
 	}))).filter((entry) => entry !== null)
-	if (!completed.length) return
+	if (!completed.length) return claim.results.length
 	const purged = await purgeCacheByTags(completed.flatMap(({ tags }) => tags))
 	const finished = completed.filter(({ pending }) => !pending)
-	if (!finished.length) return
+	if (!finished.length) return claim.results.length
 	await db.batch(finished.map(({ job }) => {
 		const key = [job.receipt_id, job.kind, job.target_id, lease]
 		const retryAt = Date.parse(job.deleted_at) + CATALOG_CACHE_GRACE_MS
@@ -133,4 +139,18 @@ export async function runAccountDeletionCleanup(env: Env, receiptId?: string, no
 		return db.prepare(`UPDATE AccountDeletionCleanup SET next_attempt_at = ? WHERE ${jobKey} AND next_attempt_at = ?`)
 			.bind(new Date(retryAt).toISOString(), ...key)
 	}))
+	return claim.results.length
+}
+
+/**
+ * Scheduled drain: a few pages per run, so a large account clears in hours rather than days. Each
+ * page fans out storage calls per job, so the round and time caps keep the run inside the
+ * invocation's subrequest budget, which the other scheduled tasks share.
+ */
+export async function drainAccountDeletionCleanup(env: Env, { maxRounds = 3, budgetMs = 25_000, now = Date.now } = {}) {
+	const startedAt = now()
+	for (let round = 0; round < maxRounds; round++) {
+		if (round > 0 && now() - startedAt >= budgetMs) return
+		if (await runAccountDeletionCleanup(env, undefined, now()) < ACCOUNT_DELETION_CLEANUP_PAGE) return
+	}
 }

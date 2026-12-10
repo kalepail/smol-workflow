@@ -3,6 +3,7 @@ import test, { after, before } from 'node:test'
 import {
 	createMockExecutionContext,
 	installCloudflareStubs,
+	mockD1Batch,
 	type CloudflareStubHandle,
 } from './helpers/harness'
 
@@ -33,6 +34,7 @@ test('GET /:id attaches Users.Username and skips Views increment when ?no_view=1
 				return {
 					bind(...args: unknown[]) {
 						return {
+							sql,
 							first: async () => {
 								if (sql.includes('FROM Smols WHERE Id = ?1') && args[0] === smolId) {
 									return {
@@ -59,6 +61,7 @@ test('GET /:id attaches Users.Username and skips Views increment when ?no_view=1
 					},
 				}
 			},
+			batch: mockD1Batch,
 		},
 	} as unknown as Env
 

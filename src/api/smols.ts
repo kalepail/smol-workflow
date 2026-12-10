@@ -15,7 +15,7 @@ import { purgeCacheByTags } from '../utils/cache'
 import { artistSmolsCacheTag, playlistCacheTags } from '../utils/cache-tags'
 import { getPendingSmols, insertPendingSmol, updatePendingSmol } from '../utils/pending-smols'
 import { assertActiveAccount } from '../utils/account-status'
-import { catalogFilter, catalogViewer, isModerated, isRestrictedNsfw } from '../utils/moderation'
+import { catalogFilter, catalogViewer, isModerated, isRestrictedNsfw, moderatedStatement } from '../utils/moderation'
 import { privateNoStore, readJsonBody, runBackground } from '../utils/http'
 import { publicCache } from '../utils/public-cache'
 import { assertNoUnresolvedMintReceipt, MintIneligible, noOpenMintBatch } from '../utils/mint-eligibility'
@@ -460,27 +460,26 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 	const payload = c.get('jwtPayload')
 	let liked = false
 
-	if (await isModerated(env.SMOL_D1, id)) throw new HTTPException(404, { message: 'Smol not found' })
+	// The moderation, row, block and like reads share one D1 round trip.
+	const viewer = catalogViewer(c)
+	const [moderated, row, blocked, likedRow] = await env.SMOL_D1.batch([
+		moderatedStatement(env.SMOL_D1, id),
+		env.SMOL_D1.prepare(`SELECT * FROM Smols WHERE Id = ?1`).bind(id),
+		env.SMOL_D1.prepare(`
+			SELECT 1 FROM BlockedUsers
+			WHERE ?1 IS NOT NULL AND blocker_address = ?1 AND blocked_address = (SELECT "Address" FROM Smols WHERE Id = ?2)
+		`).bind(viewer ?? null, id),
+		env.SMOL_D1.prepare(`SELECT 1 FROM Likes WHERE ?2 IS NOT NULL AND Id = ?1 AND "Address" = ?2`).bind(id, payload?.sub ?? null),
+	])
+	if (moderated.results.length) throw new HTTPException(404, { message: 'Smol not found' })
 
-	const smol_d1 = await env.SMOL_D1.prepare(`SELECT * FROM Smols WHERE Id = ?1`)
-		.bind(id)
-		.first<SmolD1Record>()
+	const smol_d1 = (row.results[0] as SmolD1Record | undefined) ?? null
 
 	if (smol_d1) {
-		const viewer = catalogViewer(c)
-		if (viewer && await env.SMOL_D1.prepare('SELECT 1 FROM BlockedUsers WHERE blocker_address = ? AND blocked_address = ?')
-			.bind(viewer, smol_d1.Address).first()) {
+		if (blocked.results.length) {
 			throw new HTTPException(404, { message: 'Smol not found' })
 		}
-		if (payload?.sub) {
-			const likedRow = await env.SMOL_D1.prepare(
-				`SELECT 1 FROM Likes WHERE Id = ?1 AND "Address" = ?2`
-			)
-				.bind(id, payload.sub)
-				.first()
-
-			liked = !!likedRow
-		}
+		liked = likedRow.results.length > 0
 
 		let smol_kv: Record<string, any> | null = null
 		let username: string | null = null

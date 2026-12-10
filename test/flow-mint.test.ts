@@ -12,6 +12,8 @@ import {
 	createWorkflowStep,
 	installCloudflareStubs,
 	type CloudflareStubHandle,
+	mockD1Batch,
+	type MockD1Statement,
 } from './helpers/harness'
 
 let stubs: CloudflareStubHandle
@@ -131,6 +133,7 @@ function createMintEnv(initialRows: Record<string, { Address: string; Mint_Token
 						return { success: true, meta: { changes: 0 } }
 					}
 					return {
+						sql,
 						run,
 						first: async () => {
 							if (sql.includes('INSERT INTO MintBatchStatus')) {
@@ -148,9 +151,15 @@ function createMintEnv(initialRows: Record<string, { Address: string; Mint_Token
 							return null
 						},
 						all: async () => {
-							if (sql.includes('FROM Smols WHERE Id IN')) {
-								const matched = args.map((id) => rows.get(String(id))).filter(Boolean)
+							if (/FROM Smols\s+WHERE Id IN \(SELECT value FROM json_each\(\?1\)\)/.test(sql)) {
+								const matched = (JSON.parse(String(args[0])) as string[]).map((id) => rows.get(id)).filter(Boolean)
 								return { results: matched }
+							}
+							if (sql.includes('substr(Id, 1, 12) IN (SELECT value FROM json_each(?1))')) {
+								const prefixes = new Set(JSON.parse(String(args[0])) as string[])
+								return { results: [...rows.values()]
+									.filter((row) => prefixes.has(row.Id.slice(0, 12)) && (row.Mint_Token !== null || row.Mint_Amm !== null))
+									.map(({ Id }) => ({ Id })) }
 							}
 							return { results: [] }
 						},
@@ -158,11 +167,9 @@ function createMintEnv(initialRows: Record<string, { Address: string; Mint_Token
 				},
 			}
 		},
-		async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
+		async batch(stmts: MockD1Statement[]) {
 			batchCalls += 1
-			const out = []
-			for (const stmt of stmts) out.push(await stmt.run())
-			return out
+			return mockD1Batch(stmts)
 		},
 	}
 

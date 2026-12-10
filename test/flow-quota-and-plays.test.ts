@@ -14,6 +14,7 @@ import {
 	FAKE_PNG_B64,
 	installCloudflareStubs,
 	type CloudflareStubHandle,
+	mockD1Batch,
 } from './helpers/harness'
 
 let stubs: CloudflareStubHandle
@@ -98,6 +99,7 @@ function buildQuotaFlowHarness(options: {
 						return { success: true, meta: { changes: 0 } }
 					}
 					return {
+						sql,
 						run,
 						first: async () => {
 							d1TotalCalls += 1
@@ -121,11 +123,7 @@ function buildQuotaFlowHarness(options: {
 				},
 			}
 		},
-		async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
-			const out = []
-			for (const s of stmts) out.push(await s.run())
-			return out
-		},
+		batch: mockD1Batch,
 	}
 
 	const env = {

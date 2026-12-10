@@ -1844,7 +1844,22 @@ async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Prom
 	return new Map(rows.results.map((row) => [row.Id, row]))
 }
 
-async function findLexicalTitleMatches(
+/**
+ * The BINARY (UTF-8 byte order, which is code point order) range holding every string that starts
+ * with `prefix`: `>= prefix` and `< upper`, where `upper` is the shortest string greater than every
+ * such string (null when none exists). Null when `prefix` contains NUL or a lone surrogate.
+ */
+export function lexicalPrefixRange(prefix: string): { upper: string | null } | null {
+	if (/[\0\uD800-\uDFFF]/u.test(prefix)) return null
+	const codePoints = [...prefix].map((char) => char.codePointAt(0)!)
+	while (codePoints.length && codePoints[codePoints.length - 1] === 0x10ffff) codePoints.pop()
+	if (!codePoints.length) return { upper: null }
+	const last = codePoints.pop()! + 1
+	codePoints.push(last === 0xd800 ? 0xe000 : last)
+	return { upper: String.fromCodePoint(...codePoints) }
+}
+
+export async function findLexicalTitleMatches(
 	env: Env,
 	query: string,
 	options: { viewer?: string; instrumental?: boolean }
@@ -1854,28 +1869,29 @@ async function findLexicalTitleMatches(
 	}
 
 	const folded = query.replace(/[A-Z]+/g, (run) => run.toLowerCase())
-	const prefixPattern = `${folded.replace(/[\\%_]/g, '\\$&')}%`
 	const filter = catalogFilter('Smols', options.viewer)
 	const instrumentalSql = typeof options.instrumental === 'boolean' ? ' AND Instrumental = ?' : ''
-	const bindings: unknown[] = [
-		folded,
-		...filter.bindings,
-		...(typeof options.instrumental === 'boolean' ? [options.instrumental ? 1 : 0] : []),
-		folded,
-		prefixPattern,
-		SEARCH_LEXICAL_TITLE_LIMIT,
-	]
+	const instrumentalBindings = typeof options.instrumental === 'boolean' ? [options.instrumental ? 1 : 0] : []
+	// Exact and prefix matches are one range on idx_smols_public_title_lower. LIKE stops at NUL and a
+	// lone surrogate has no UTF-8 encoding, so those queries keep the equivalent LIKE predicate.
+	const range = lexicalPrefixRange(folded)
+	const matchSql = range === null
+		? "(LOWER(Title) = ? OR LOWER(Title) LIKE ? ESCAPE '\\')"
+		: `LOWER(Title) >= ?${range.upper === null ? '' : ' AND LOWER(Title) < ?'}`
+	const matchBindings = range === null
+		? [folded, `${folded.replace(/[\\%_]/g, '\\$&')}%`]
+		: [folded, ...(range.upper === null ? [] : [range.upper])]
 
 	const { results } = await env.SMOL_D1.prepare(`
 		SELECT Id, CASE WHEN LOWER(Title) = ? THEN 1 ELSE 0 END AS ExactMatch
 		FROM Smols
 		WHERE Public = 1
 			AND ${filter.sql}${instrumentalSql}
-			AND (LOWER(Title) = ? OR LOWER(Title) LIKE ? ESCAPE '\\')
+			AND ${matchSql}
 		ORDER BY ExactMatch DESC, Created_At DESC
 		LIMIT ?
 	`)
-		.bind(...bindings)
+		.bind(folded, ...filter.bindings, ...instrumentalBindings, ...matchBindings, SEARCH_LEXICAL_TITLE_LIMIT)
 		.all<{ Id: string; ExactMatch: number }>()
 
 	return results.map((row) => ({ Id: row.Id, exact: row.ExactMatch === 1 }))

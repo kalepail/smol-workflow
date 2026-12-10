@@ -30,33 +30,21 @@ export async function putLike(c: Context<HonoEnv, '/:id'>) {
 	const id = req.param('id')
 	const payload = c.get('jwtPayload')!
 
-	const deleteResult = await env.SMOL_D1.prepare(
-		`DELETE FROM Likes WHERE Id = ?1 AND "Address" = ?2`
-	)
-		.bind(id, payload.sub)
-		.run()
+	// One atomic toggle: the insert runs only when the delete found nothing, and only for a visible song,
+	// so concurrent toggles never collapse and a song hidden mid-request is never liked.
+	const filter = catalogFilter('s', catalogViewer(c))
+	const [unliked, liked] = await env.SMOL_D1.batch([
+		env.SMOL_D1.prepare(`DELETE FROM Likes WHERE Id = ?1 AND "Address" = ?2`).bind(id, payload.sub),
+		env.SMOL_D1.prepare(`
+			INSERT OR IGNORE INTO Likes (Id, "Address", Liked_At)
+			SELECT s.Id, ?, CURRENT_TIMESTAMP FROM Smols s WHERE changes() = 0 AND s.Id = ? AND ${filter.sql}
+		`).bind(payload.sub, id, ...filter.bindings),
+	])
 
 	// Like state is only ever served from private/no-store responses, so there is no shared cache to purge.
-	if (deleteResult.meta.changes > 0) {
-		return c.body(null, 204)
-	}
-
-	const filter = catalogFilter('Smols', catalogViewer(c))
-	const smol = await env.SMOL_D1.prepare(
-		`SELECT 1 FROM Smols WHERE Id = ? AND ${filter.sql}`
-	)
-		.bind(id, ...filter.bindings)
-		.first()
-
-	if (!smol) {
+	if (!unliked.meta.changes && !liked.meta.changes) {
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
-
-	await env.SMOL_D1.prepare(
-		`INSERT OR IGNORE INTO Likes (Id, "Address", Liked_At) VALUES (?1, ?2, CURRENT_TIMESTAMP)`
-	)
-		.bind(id, payload.sub)
-		.run()
 
 	return c.body(null, 204)
 }

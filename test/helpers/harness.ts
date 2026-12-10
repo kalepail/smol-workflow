@@ -319,6 +319,32 @@ export function createMockEdgeCache() {
 	return { cache, entries, stats }
 }
 
+/** A hand-written D1 statement mock. `sql` lets `mockD1Batch` answer reads the way D1 does. */
+export interface MockD1Statement {
+	sql?: string
+	run: () => Promise<unknown>
+	first?: () => Promise<unknown>
+	all?: () => Promise<{ results?: unknown[] }>
+}
+
+/**
+ * `D1Database.batch` over statement mocks: a read resolves to `{ results, meta }` from the mock's
+ * `all()` (or its `first()` row), a write to its `run()` result, in order.
+ */
+export async function mockD1Batch(statements: MockD1Statement[]) {
+	const out: unknown[] = []
+	for (const statement of statements) {
+		if (statement.sql && /^\s*(SELECT|WITH)\b/i.test(statement.sql)) {
+			const all = await statement.all?.()
+			const row = all?.results?.length ? undefined : await statement.first?.()
+			out.push({ success: true, results: all?.results?.length ? all.results : row == null ? [] : [row], meta: { changes: 0 } })
+		} else {
+			out.push(await statement.run())
+		}
+	}
+	return out
+}
+
 export function createMockExecutionContext() {
 	const pending: Promise<unknown>[] = []
 	const ctx = {

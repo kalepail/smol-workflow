@@ -74,9 +74,6 @@ ON Smols(Song_1);
 CREATE INDEX IF NOT EXISTS idx_smols_song_2
 ON Smols(Song_2);
 
-CREATE INDEX IF NOT EXISTS idx_likes_address_id
-ON Likes("Address", Id);
-
 -- Mirrors migrations/0008_likes_liked_at.sql.
 CREATE INDEX IF NOT EXISTS idx_likes_address_liked_at
 ON Likes("Address", Liked_At);
@@ -87,14 +84,8 @@ ON Playlists(Title, Id);
 CREATE INDEX IF NOT EXISTS idx_mixtapes_created
 ON Mixtapes(Created_At DESC, Id DESC);
 
-CREATE INDEX IF NOT EXISTS idx_mixtapes_visibility_created
-ON Mixtapes(Visibility, Created_At DESC, Id DESC);
-
 CREATE INDEX IF NOT EXISTS idx_mixtapes_address_created
 ON Mixtapes("Address", Created_At DESC, Id DESC);
-
-CREATE INDEX IF NOT EXISTS idx_users_address
-ON Users("Address");
 
 -- Mirrors migrations/0004_users_address_unique.sql.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_users_address_unique
@@ -155,18 +146,12 @@ BEGIN
     UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1;
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_mixtape_epoch_smol_insert
-AFTER INSERT ON Smols
-WHEN NEW.Public = 1 AND EXISTS (
-    SELECT 1 FROM Mixtapes WHERE instr(',' || replace(Smols, ' ', '') || ',', ',' || NEW.Id || ',') > 0
-)
-BEGIN
-    UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1;
-END;
+-- Mirrors migrations/0009_sql_audit.sql. trg_mixtape_epoch_smol_insert follows MixtapeMember below.
+CREATE INDEX IF NOT EXISTS idx_smols_minted_prefix
+ON Smols(substr(Id, 1, 12)) WHERE Mint_Token IS NOT NULL OR Mint_Amm IS NOT NULL;
 
--- Mirrors migrations/0003_storage_query_optimization.sql.
-CREATE INDEX IF NOT EXISTS idx_smols_minted_created
-ON Smols(Created_At DESC, Id DESC) WHERE Mint_Token IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_smols_public_title_lower
+ON Smols(LOWER(Title)) WHERE Public = 1;
 
 -- 0002 stores ordered membership in Mixtapes.Smols. Keep an ordered reverse index in sync
 -- with every insert/edit/merge, including writes by the previous worker during rollout.
@@ -213,6 +198,13 @@ CREATE TRIGGER IF NOT EXISTS trg_mixtape_member_delete
 AFTER DELETE ON Mixtapes
 BEGIN
     DELETE FROM MixtapeMember WHERE mix_id = OLD.Id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_mixtape_epoch_smol_insert
+AFTER INSERT ON Smols
+WHEN NEW.Public = 1 AND EXISTS (SELECT 1 FROM MixtapeMember WHERE smol_id = NEW.Id)
+BEGIN
+    UPDATE MixtapeState SET Epoch = Epoch + 1 WHERE Id = 1;
 END;
 
 -- Publish mint metadata under a new public cache key in the same D1 transaction.

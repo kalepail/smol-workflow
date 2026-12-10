@@ -20,9 +20,12 @@ export function catalogViewer(c: Context<HonoEnv>) {
 	return c.get('nativeSession')?.address
 }
 
+export function moderatedStatement(db: D1Database, id: string) {
+	return db.prepare("SELECT 1 FROM ContentModeration WHERE target_id = ? AND status IN ('held', 'removed')").bind(id)
+}
+
 export function isModerated(db: D1Database, id: string) {
-	return db.prepare("SELECT 1 FROM ContentModeration WHERE target_id = ? AND status IN ('held', 'removed')")
-		.bind(id).first()
+	return moderatedStatement(db, id).first()
 }
 
 /** A missing verdict on legacy content is allowed. Unsafe, unknown and malformed verdicts are restricted. */

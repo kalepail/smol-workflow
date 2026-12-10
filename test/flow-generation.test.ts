@@ -12,6 +12,7 @@ import {
 	installCloudflareStubs,
 	SuspendSignal,
 	type CloudflareStubHandle,
+	mockD1Batch,
 } from './helpers/harness'
 
 let stubs: CloudflareStubHandle
@@ -105,6 +106,7 @@ function buildMockEnv(options: {
 						return { success: true, meta: { changes: 0 } }
 					}
 					return {
+						sql,
 						run,
 						first: async () => {
 							if (sql.includes('SELECT * FROM Smols WHERE Id = ?1')) {
@@ -126,13 +128,7 @@ function buildMockEnv(options: {
 				},
 			}
 		},
-		async batch(stmts: Array<{ run: () => Promise<unknown> }>) {
-			const results = []
-			for (const s of stmts) {
-				results.push(await s.run())
-			}
-			return results
-		},
+		batch: mockD1Batch,
 	}
 
 	const env = {
