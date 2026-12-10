@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import test, { after, before } from 'node:test'
 import { Address, hash, Keypair, Networks, StrKey, xdr } from '@stellar/stellar-sdk/base'
+import { issueAuthChallenge } from '../src/utils/auth-challenges'
 import { derivePasskeyKitContractId } from '../src/passkey'
 import { instanceKey, type LedgerPage } from '../src/utils/chain'
 import {
@@ -74,6 +75,7 @@ function buildRegistrationResponse(params: {
 	rpId: string
 	credentialId: Buffer
 	responseIdOverride?: string
+	challenge?: string
 }) {
 	const { publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
 	const spkiDer = publicKey.export({ type: 'spki', format: 'der' }) as Buffer
@@ -93,7 +95,7 @@ function buildRegistrationResponse(params: {
 		encodeCborText('authData'), encodeCborBytes(authData),
 	])
 
-	const challenge = Buffer.from('stellaristhebetterblockchain').toString('base64url')
+	const challenge = params.challenge ?? Buffer.from('stellaristhebetterblockchain').toString('base64url')
 	const clientDataJSON = Buffer.from(JSON.stringify({
 		type: 'webauthn.create',
 		challenge,
@@ -175,7 +177,13 @@ function createHarness(envOverrides: Partial<Env> = {}) {
 		return res
 	}
 
-	return { db, env, kvStore, request }
+	/** A registration signed over a freshly issued web signup challenge. */
+	async function registration(params: { origin: string; rpId: string; credentialId: Buffer }) {
+		const { challengeId, challenge } = await issueAuthChallenge(d1, { purpose: 'signup', channel: 'web' })
+		return { challengeId, response: buildRegistrationResponse({ ...params, challenge }) }
+	}
+
+	return { db, env, kvStore, request, registration }
 }
 
 test('P0-1: passkey-kit contractId derivation matches passkey-kit@0.12.0 formula exactly', () => {
@@ -272,7 +280,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 
 	// 3. Already-deployed contract on-chain (live AND archived) -> 409, no Users row written
 	for (const archived of [false, true]) {
-		const { db, request } = createHarness({
+		const { db, request, registration } = createHarness({
 			KALE_WORKER: {
 				readEntries: async () => ({
 					latestLedger: LEDGER,
@@ -289,7 +297,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 					type: 'create',
 					keyId,
 					contractId: derivedContractId,
-					response,
+					...await registration({ origin, rpId: 'smol.xyz', credentialId }),
 					username: 'alice',
 				}),
 			})
@@ -314,7 +322,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 			{ readEntries: async () => { throw new Error('RPC timeout') } },
 			{ readEntries: async () => ({ latestLedger: LEDGER, archiveAware: false, entries: [] }) },
 		]) {
-			const { db, request } = createHarness({
+			const { db, request, registration } = createHarness({
 				KALE_WORKER: badBinding as unknown as Env['KALE_WORKER'],
 			})
 			try {
@@ -325,7 +333,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 						type: 'create',
 						keyId,
 						contractId: derivedContractId,
-						response,
+						...await registration({ origin, rpId: 'smol.xyz', credentialId }),
 						username: 'alice',
 					}),
 				})
@@ -377,7 +385,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 
 	// 6. Happy path (undeployed contract, base64url padded keyId normalization) -> 200, then repeat -> 409
 	{
-		const { db, request } = createHarness()
+		const { db, request, registration } = createHarness()
 		try {
 			const paddedKeyId = `${keyId}==`
 			const res = await request('/login', {
@@ -387,7 +395,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 					type: 'create',
 					keyId: paddedKeyId,
 					contractId: derivedContractId,
-					response,
+					...await registration({ origin, rpId: 'smol.xyz', credentialId }),
 					username: 'alice',
 				}),
 			})
@@ -412,7 +420,7 @@ test('P0-1 & Item 2: POST /login type=create enforces derivation, undeployed on-
 					type: 'create',
 					keyId,
 					contractId: derivedContractId,
-					response,
+					...await registration({ origin, rpId: 'smol.xyz', credentialId }),
 					username: 'alice-two',
 				}),
 			})
@@ -582,7 +590,7 @@ test('Item 4: exact-match CORS allowlist and gated localhost in CORS + passkey o
 
 	// 2. Local dev enabled (ALLOW_LOCALHOST_ORIGINS === 'true')
 	{
-		const { db, request } = createHarness({ ALLOW_LOCALHOST_ORIGINS: 'true' })
+		const { db, request, registration } = createHarness({ ALLOW_LOCALHOST_ORIGINS: 'true' })
 		try {
 			for (const localOrigin of ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173']) {
 				const res = await request('/logout', { method: 'OPTIONS', headers: { Origin: localOrigin } })
@@ -593,7 +601,6 @@ test('Item 4: exact-match CORS allowlist and gated localhost in CORS + passkey o
 			assert.equal(evilRes.headers.get('Access-Control-Allow-Origin'), null)
 
 			// Localhost passkey registration succeeds when ALLOW_LOCALHOST_ORIGINS === 'true'
-			const localResp = buildRegistrationResponse({ origin: 'http://localhost:3000', rpId: 'localhost', credentialId })
 			const loginRes = await request('/login', {
 				method: 'POST',
 				headers: { Origin: 'http://localhost:3000', 'Content-Type': 'application/json' },
@@ -601,7 +608,7 @@ test('Item 4: exact-match CORS allowlist and gated localhost in CORS + passkey o
 					type: 'create',
 					keyId,
 					contractId: derivedContractId,
-					response: localResp,
+					...await registration({ origin: 'http://localhost:3000', rpId: 'localhost', credentialId }),
 					username: 'localuser',
 				}),
 			})

@@ -11,12 +11,13 @@ import {
 	assertContractUndeployed,
 	derivePasskeyKitContractId,
 	normalizeBase64UrlId,
+	resolvePasskeyVerificationTarget,
 	verifyRegistration,
 	verifyAuthentication,
 	type Protocol,
 } from '../passkey'
 import { bytesEqual } from '../utils/bytes'
-import { AUTH_ORIGIN, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
+import { issueAuthChallenge, limitChallengeIssuance, prepareAuthChallenge } from '../utils/auth-challenges'
 import { parseExtraSmolOrigins } from '../utils/cors'
 import { assertActiveAccount } from '../utils/account-status'
 import { privateNoStore, readJsonBody } from '../utils/http'
@@ -63,7 +64,7 @@ async function enforceAuthNoStore(c: Context<HonoEnv, string>, next: Next) {
 	}
 }
 
-auth.post('/auth/challenge', enforceAuthNoStore, async (c) => {
+auth.post('/auth/challenge', enforceAuthNoStore, limitChallengeIssuance, async (c) => {
 	const { purpose, subject } = await readJsonBody(c)
 	if (purpose !== 'signin' && purpose !== 'signup') {
 		throw new HTTPException(400, { message: 'Invalid passkey challenge purpose' })
@@ -161,20 +162,10 @@ auth.post('/login', async (c) => {
 
 	const allowLocalhost = env.ALLOW_LOCALHOST_ORIGINS === 'true'
 	const extraSmolOrigins = parseExtraSmolOrigins(env.EXTRA_CORS_ORIGINS)
-	const allowedBoundOrigins = [AUTH_ORIGIN, ...extraSmolOrigins]
-	async function prepareLoginChallenge(purpose: 'signup' | 'signin', subject: string) {
-		const proof = await prepareAuthChallenge(env.SMOL_D1, response, { purpose, channel: 'web', subject }, {
-			challengeId: body.challengeId,
-			allowLegacy: env.LOGIN_CHALLENGE_MODE !== 'enforce',
-		})
-		const originAllowed = allowedBoundOrigins.some(
-			(allowed) => host === allowed || host?.startsWith(allowed + '/'),
-		)
-		if (proof.bound && !originAllowed) {
-			throw new HTTPException(400, { message: 'Passkey origin does not match this domain' })
-		}
-		return proof
-	}
+	// One origin policy for every passkey check on this request. Rejects any other origin with a 400.
+	const target = resolvePasskeyVerificationTarget(host, { allowLocalhost, extraOrigins: extraSmolOrigins })
+	const prepareLoginChallenge = (purpose: 'signup' | 'signin', subject: string) =>
+		prepareAuthChallenge(env.SMOL_D1, response, { purpose, channel: 'web', subject }, { challengeId: body.challengeId })
 
 	let verifiedKeyId: string
 	let verifiedContractId: string
@@ -268,10 +259,11 @@ auth.post('/login', async (c) => {
 				.bind(contractId).first<{ Username: string; Key_Id: string | null; Passkey_Public_Key: string | null }>()
 			if (user?.Passkey_Public_Key) {
 				const canonical = normalizeBase64UrlId(keyId)?.canonical
-				if (!proof.bound || !canonical || canonical !== user.Key_Id || derivePasskeyKitContractId(canonical) !== contractId) {
-					throw new HTTPException(400, { message: 'A bound challenge for the original passkey is required' })
+				if (!canonical || canonical !== user.Key_Id || derivePasskeyKitContractId(canonical) !== contractId) {
+					throw new HTTPException(400, { message: 'Sign in with the passkey that created this account' })
 				}
-				await verifyStoredPasskey(canonical, user.Passkey_Public_Key, response, proof.challenge, allowedBoundOrigins)
+				await verifyStoredPasskey(canonical, user.Passkey_Public_Key, response, proof.challenge,
+					[target.expectedOrigin], target.expectedRPID)
 				verifiedKeyId = canonical
 			} else {
 				await verifyAuthentication(

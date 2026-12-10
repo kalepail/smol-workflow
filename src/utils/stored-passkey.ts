@@ -4,12 +4,13 @@ import { AUTH_ORIGIN, AUTH_RP_ID } from './auth-challenges'
 
 export async function verifyStoredPasskey(
 	keyId: string, publicKey: string, rawResponse: unknown, challenge: string, expectedOrigins: string[] = [AUTH_ORIGIN],
+	expectedRPID: string | string[] = AUTH_RP_ID,
 ) {
 	const response = rawResponse as AuthenticationResponseJSON | null
 	try {
 		if (response?.id === keyId && response.rawId === keyId) {
 			const result = await verifyAuthenticationResponse({
-				response, expectedChallenge: challenge, expectedOrigin: expectedOrigins, expectedRPID: AUTH_RP_ID,
+				response, expectedChallenge: challenge, expectedOrigin: expectedOrigins, expectedRPID,
 				requireUserVerification: true,
 				// Synced passkeys can use a zero counter. The server challenge prevents replay.
 				credential: { id: keyId, publicKey: Buffer.from(publicKey, 'base64url'), counter: 0 },

@@ -38,7 +38,7 @@ function setup(hashes = configuredHashes) {
 	const { d1 } = createSqliteD1(db)
 	const entries: LedgerPage['entries'] = []
 	const env = {
-		SMOL_D1: d1, ANDROID_APK_KEY_HASHES: hashes, LOGIN_CHALLENGE_MODE: 'enforce',
+		SMOL_D1: d1, ANDROID_APK_KEY_HASHES: hashes, AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
 		SECRET: 'web-fixture-key', NATIVE_JWT_SECRET: 'native-fixture-key',
 		KALE_WORKER: { readEntries: async ({ keys }: { keys: string[] }) => ({
 			latestLedger: 1000, archiveAware: true, entries: entries.filter((entry) => keys.includes(entry.key)),

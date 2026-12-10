@@ -54,7 +54,7 @@ function setup(t: TestContext) {
 	const messages: SearchQueueMessage[] = []
 	const environment = {
 		SMOL_D1: d1, SMOL_KV: KV, SMOL_BUCKET: bucket.bucket, DURABLE_OBJECT: durable.namespace,
-		NATIVE_API_ENABLED: 'true', LOGIN_CHALLENGE_MODE: 'dual',
+		NATIVE_API_ENABLED: 'true', AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
 		SECRET: secret, NATIVE_JWT_SECRET: nativeSecret, ADMIN_SECRET: adminSecret,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },
 		WORKFLOW: {
@@ -140,14 +140,18 @@ test('challenge service enforces expiry, channel, subject, operation and atomic 
 	assert.equal(issued.rpId, 'smol.xyz')
 	const response = passkey().assertion(issued.challenge)
 	for (const scope of [{ channel: 'web' }, { purpose: 'signin' }, { subject: 'bob' }, { operation: 'other' }] as const) {
-		await assert.rejects(prepareAuthChallenge(d1, response, { ...bound, ...scope }, { allowLegacy: true }))
+		await assert.rejects(prepareAuthChallenge(d1, response, { ...bound, ...scope }, { challengeId: issued.challengeId }))
 	}
-	const proofs = await Promise.all([prepareAuthChallenge(d1, response, bound), prepareAuthChallenge(d1, response, bound)])
+	for (const challengeId of [undefined, '', crypto.randomUUID()]) {
+		await assert.rejects(prepareAuthChallenge(d1, response, bound, { challengeId }), 'the issued id is required')
+	}
+	const prepare = () => prepareAuthChallenge(d1, response, bound, { challengeId: issued.challengeId })
+	const proofs = await Promise.all([prepare(), prepare()])
 	assert.deepEqual((await Promise.allSettled(proofs.map((proof) => proof.consume()))).map((outcome) => outcome.status).sort(),
 		['fulfilled', 'rejected'])
 	const expired = await issueAuthChallenge(d1, bound)
 	db.prepare("UPDATE AuthChallenges SET expires_at = '2000-01-01T00:00:00.000Z' WHERE id = ?").run(expired.challengeId)
-	await assert.rejects(prepareAuthChallenge(d1, passkey().assertion(expired.challenge), bound, { allowLegacy: true }))
+	await assert.rejects(prepareAuthChallenge(d1, passkey().assertion(expired.challenge), bound, { challengeId: expired.challengeId }))
 })
 
 test('hourly auth pruning removes expired challenges and old sessions with their push tokens', async (t) => {
@@ -180,9 +184,9 @@ test('hourly auth pruning removes expired challenges and old sessions with their
 			['active', 'expired-recent', 'revoked-recent'])
 	}
 	const webScope = { purpose: 'signin', channel: 'web' } as const
-	await assert.rejects(prepareAuthChallenge(d1, passkey().assertion(expired.challenge), webScope, { allowLegacy: true }))
-	const legacy = Buffer.alloc(32, 42).toString('base64url')
-	await prepareAuthChallenge(d1, passkey().assertion(legacy), webScope, { allowLegacy: true })
+	await assert.rejects(prepareAuthChallenge(d1, passkey().assertion(expired.challenge), webScope, { challengeId: expired.challengeId }))
+	const unissued = Buffer.alloc(32, 42).toString('base64url')
+	await assert.rejects(prepareAuthChallenge(d1, passkey().assertion(unissued), webScope, { challengeId: crypto.randomUUID() }))
 })
 
 test('native signing key is trimmed and cannot alias either web or admin credentials', () => {
@@ -193,21 +197,49 @@ test('native signing key is trimmed and cannot alias either web or admin credent
 	assert.equal(nativeSigningKey({ ...env, NATIVE_JWT_SECRET: ' native-key ' }), 'native-key')
 })
 
-test('web login dual mode retains legacy, excludes native and consumed proofs, and supports enforce mode', async (t) => {
+test('web login accepts only an issued web challenge, once, from an approved passkey origin', async (t) => {
 	const h = setup(t)
-	const web = async (key: ReturnType<typeof passkey>, challenge: string, challengeId?: string) => h.request('/login', {
-		method: 'POST', headers: { Origin: origin },
-		body: { type: 'create', contractId: key.address, keyId: key.keyId, username: 'Web', challengeId, response: key.registration(challenge) },
-	})
-	const legacy = randomBytes(20).toString('base64url')
-	assert.equal((await web(passkey(), legacy)).status, 200)
-	const wrong = await h.challenge('signup')
-	assert.equal((await web(passkey(), wrong.challenge)).status, 400)
-	h.environment.LOGIN_CHALLENGE_MODE = 'enforce'
-	assert.equal((await web(passkey(), legacy)).status, 400)
+	const web = async (challenge: string, challengeId?: string, from = origin) => {
+		const key = passkey()
+		return h.request('/login', {
+			method: 'POST', headers: { Origin: from },
+			body: { type: 'create', contractId: key.address, keyId: key.keyId, username: 'Web', challengeId,
+				response: key.registration(challenge, { origin: from }) },
+		})
+	}
+	const unissued = randomBytes(32).toString('base64url')
+	assert.equal((await web(unissued)).status, 400)
+	assert.equal((await web(unissued, crypto.randomUUID())).status, 400)
+	const native = await h.challenge('signup')
+	assert.equal((await web(native.challenge, native.challengeId)).status, 400, 'a native challenge never signs a web login')
 	const fresh = await h.challenge('signup', undefined, '')
-	assert.equal((await web(passkey(), fresh.challenge, fresh.challengeId)).status, 200)
-	assert.equal((await web(passkey(), fresh.challenge, fresh.challengeId)).status, 400)
+	assert.equal((await web(fresh.challenge)).status, 400, 'the challenge id is required')
+	assert.equal((await web(fresh.challenge, fresh.challengeId)).status, 200)
+	assert.equal((await web(fresh.challenge, fresh.challengeId)).status, 400, 'a challenge signs one login')
+	const noot = await h.challenge('signup', undefined, '')
+	assert.equal((await web(noot.challenge, noot.challengeId, 'https://noot.smol.xyz')).status, 200, 'every approved passkey origin can log in')
+	const foreign = await h.challenge('signup', undefined, '')
+	assert.equal((await web(foreign.challenge, foreign.challengeId, 'https://evil.example')).status, 400)
+})
+
+test('both challenge endpoints share a per-IP issuance limit', async (t) => {
+	const h = setup(t)
+	const keys: string[] = []
+	h.environment.AUTH_CHALLENGE_LIMITER = { limit: async ({ key }: { key: string }) => {
+		keys.push(key)
+		return { success: keys.filter((seen) => seen === key).length <= 2 }
+	} } as unknown as RateLimit
+	const issue = (path: string, ip: string) => h.request(path, {
+		method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: { purpose: 'signin' },
+	})
+	assert.equal((await issue('/auth/challenge', '203.0.113.7')).status, 200)
+	assert.equal((await issue('/v1/ios/auth/challenge', '203.0.113.7')).status, 200)
+	const limited = await issue('/auth/challenge', '203.0.113.7')
+	assert.equal(limited.status, 429)
+	assert.equal(limited.headers.get('Retry-After'), '60')
+	assert.equal((await issue('/v1/ios/auth/challenge', '203.0.113.7')).status, 429)
+	assert.equal((await issue('/auth/challenge', '198.51.100.9')).status, 200, 'other clients are unaffected')
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AuthChallenges').get()?.n, 3, 'a limited request writes nothing')
 })
 
 test('native registration and assertion pin origin, RP and user verification; signin never registers a credential', async (t) => {

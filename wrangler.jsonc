@@ -102,13 +102,20 @@
             }
         ]
     },
+    // Per-location cap on anonymous passkey challenge issuance (web and native), keyed by client IP.
+    "ratelimits": [
+        {
+            "name": "AUTH_CHALLENGE_LIMITER",
+            "namespace_id": "41201",
+            "simple": { "limit": 20, "period": 60 }
+        }
+    ],
     /**
    * Environment Variables
    * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
    */
     "vars": {
         "NATIVE_API_ENABLED": "true",
-        "LOGIN_CHALLENGE_MODE": "dual",
         "ANDROID_APK_KEY_HASHES": "KtiADvDITy2ug6u2EGWjNXZ3cEmBB1DP5NUMTWKmVos",
         "RPC_URL": "https://rpc.lightsail.network/",
         "NETWORK_PASSPHRASE": "Public Global Stellar Network ; September 2015",

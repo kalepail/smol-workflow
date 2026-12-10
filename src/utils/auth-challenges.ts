@@ -1,11 +1,10 @@
+import type { Context, Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import { normalizeBase64UrlId } from '../passkey'
+import type { HonoEnv } from '../types'
 
 export const AUTH_RP_ID = 'smol.xyz'
 export const AUTH_ORIGIN = 'https://smol.xyz'
-
-// Dual mode must still recognize server-issued challenges after their expired rows are pruned.
-const ISSUED_PREFIX = Buffer.from('smol-v1:')
 
 type Purpose = 'signin' | 'signup' | 'delete-account'
 type Binding = {
@@ -17,8 +16,7 @@ type Binding = {
 
 export async function issueAuthChallenge(db: D1Database, binding: Binding) {
 	const id = crypto.randomUUID()
-	const entropy = crypto.getRandomValues(new Uint8Array(32 - ISSUED_PREFIX.length))
-	const challenge = Buffer.concat([ISSUED_PREFIX, entropy]).toString('base64url')
+	const challenge = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')
 	const now = Date.now()
 	const expiresAt = new Date(now + 5 * 60_000).toISOString()
 	await db.prepare(`
@@ -44,15 +42,18 @@ function invalidChallenge(): never {
 	throw new HTTPException(400, { message: 'Invalid, expired, or already used passkey challenge' })
 }
 
-/** Select the expected value before verification, then consume it only after proof succeeds. */
+/**
+ * Every challenge is issued by this server and named by its id. Select it before verification, then
+ * consume it only after the proof succeeds.
+ */
 export async function prepareAuthChallenge(
 	db: D1Database,
 	response: unknown,
 	binding: Binding,
-	options: { challengeId?: unknown; allowLegacy?: boolean; requireSubject?: boolean } = {},
+	options: { challengeId: unknown; requireSubject?: boolean },
 ) {
+	if (typeof options.challengeId !== 'string' || !options.challengeId) return invalidChallenge()
 	let challenge: string
-	let issued: boolean
 	try {
 		const credential = response as { response?: { clientDataJSON?: unknown } } | null
 		const encoded = normalizeBase64UrlId(credential?.response?.clientDataJSON)
@@ -60,18 +61,13 @@ export async function prepareAuthChallenge(
 		const nonce = normalizeBase64UrlId(clientData?.challenge)
 		if (!nonce || nonce.buffer.length < 16) invalidChallenge()
 		challenge = clientData.challenge
-		issued = nonce.buffer.subarray(0, ISSUED_PREFIX.length).equals(ISSUED_PREFIX)
 	} catch {
 		return invalidChallenge()
 	}
 
-	const row = await db.prepare('SELECT * FROM AuthChallenges WHERE challenge = ?')
-		.bind(challenge).first<ChallengeRow>()
-	if (!row && !issued && options.allowLegacy && options.challengeId === undefined) {
-		return { challenge, bound: false as const, consume: async () => {} }
-	}
+	const row = await db.prepare('SELECT * FROM AuthChallenges WHERE id = ? AND challenge = ?')
+		.bind(options.challengeId, challenge).first<ChallengeRow>()
 	if (!row
-		|| (options.challengeId !== undefined && row.id !== options.challengeId)
 		|| row.purpose !== binding.purpose || row.channel !== binding.channel || row.rp_id !== AUTH_RP_ID
 		|| (row.subject !== null && row.subject !== binding.subject)
 		|| (options.requireSubject && row.subject !== binding.subject)
@@ -82,7 +78,6 @@ export async function prepareAuthChallenge(
 
 	return {
 		challenge,
-		bound: true as const,
 		claim(consumptionId: string | null = null) {
 			const now = new Date().toISOString()
 			return db.prepare(`
@@ -97,4 +92,12 @@ export async function prepareAuthChallenge(
 			if (result.meta.changes !== 1) invalidChallenge()
 		},
 	}
+}
+
+/** Challenges are anonymous D1 writes, so each client IP gets a bounded issuance rate. */
+export async function limitChallengeIssuance(c: Context<HonoEnv>, next: Next) {
+	const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
+	const { success } = await c.env.AUTH_CHALLENGE_LIMITER.limit({ key: `auth-challenge:${ip}` })
+	if (!success) return c.text('Too many passkey challenges; try again shortly', 429, { 'Retry-After': '60' })
+	await next()
 }

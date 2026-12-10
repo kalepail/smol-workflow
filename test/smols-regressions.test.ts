@@ -88,7 +88,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: wrappedDo,
 		NATIVE_API_ENABLED: 'true',
-		LOGIN_CHALLENGE_MODE: 'dual',
+		AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },

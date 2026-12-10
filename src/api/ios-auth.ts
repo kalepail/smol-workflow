@@ -8,7 +8,7 @@ import { sign } from 'hono/jwt'
 import type { HonoEnv } from '../types'
 import { assertContractUndeployed, derivePasskeyKitContractId, normalizeBase64UrlId, verifyAuthenticationForTarget } from '../passkey'
 import { parseAndroidOrigins } from '../utils/android-origins'
-import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
+import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, limitChallengeIssuance, prepareAuthChallenge } from '../utils/auth-challenges'
 import { readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
 import { parseUsername } from '../utils/username'
@@ -70,7 +70,7 @@ async function verifyNativeAssertion(
 	await verifyStoredPasskey(keyId, user.publicKey, response, challenge, expectedOrigins)
 }
 
-iosAuth.post('/auth/challenge', async (c, next) => {
+iosAuth.post('/auth/challenge', limitChallengeIssuance, async (c, next) => {
 	const { purpose } = await readJsonBody(c)
 	if (purpose === 'delete-account') return requireNativeAuth(c, next)
 	if (purpose !== 'signin' && purpose !== 'signup') {
@@ -98,7 +98,6 @@ iosAuth.post('/auth/exchange', async (c) => {
 
 	const candidate = derivePasskeyKitContractId(keyId)
 	const proof = await prepareAuthChallenge(env.SMOL_D1, response, { purpose: type, channel: 'native' }, { challengeId })
-	if (!proof.bound) invalidProof()
 	const findByAddress = () => env.SMOL_D1.prepare(`${selectUser} WHERE u.Address = ?`).bind(candidate).first<User>()
 	const conflict = () => c.json({ error: 'Account already exists', code: 'ACCOUNT_EXISTS' }, 409)
 
@@ -207,7 +206,7 @@ export async function verifyAccountDeletionProof(c: Parameters<typeof nativeSess
 		purpose: 'delete-account', channel: 'native', subject: address, operation: 'delete-account',
 	}, { challengeId, requireSubject: true })
 	const user = await c.env.SMOL_D1.prepare(`${selectUser} WHERE u.Address = ?`).bind(address).first<User>()
-	if (!proof.bound || !user || (user.keyId !== null && user.keyId !== keyId)) invalidProof()
+	if (!user || (user.keyId !== null && user.keyId !== keyId)) invalidProof()
 	await verifyNativeAssertion(c.env, user, keyId, response, proof.challenge)
 	return { ...proof, challengeId }
 }

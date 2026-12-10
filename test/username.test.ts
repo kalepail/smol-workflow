@@ -66,7 +66,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: durable.namespace,
 		NATIVE_API_ENABLED: 'true',
-		LOGIN_CHALLENGE_MODE: 'dual',
+		AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		ADMIN_SECRET,

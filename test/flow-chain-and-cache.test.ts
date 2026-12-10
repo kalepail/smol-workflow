@@ -10,6 +10,7 @@ import {
 	createMockUserQuotaNamespace, createSqliteD1, createWorkflowStep, installCloudflareStubs,
 } from './helpers/harness'
 import { MAINNET_MINT_IDENTITY } from '../src/chain/mint-authorization'
+import { issueAuthChallenge } from '../src/utils/auth-challenges'
 import { playlistCacheTag } from '../src/utils/cache-tags'
 import { buildFeCoinItCarrier, buildFeCoinThemCarrier, createPasskey, type FeIdentity } from './fixtures/mint-authz/fe-builder'
 import { testIdentity, testIssuerKeypair } from './fixtures/mint-authz/generate'
@@ -522,21 +523,24 @@ test('mainnet login accepts archived signers for both protocols and rejects test
 	const credentialId = Buffer.alloc(32, 13)
 	const keyId = credentialId.toString('base64url')
 	const origin = 'https://smol.xyz'
-	const clientData = Buffer.from(JSON.stringify({
-		type: 'webauthn.get', origin, challenge: Buffer.alloc(32, 5).toString('base64url'),
-	}))
 	const authenticatorData = Buffer.concat([createHash('sha256').update('smol.xyz').digest(), Buffer.from([1, 0, 0, 0, 1])])
-	const signature = sign('sha256', Buffer.concat([authenticatorData, createHash('sha256').update(clientData).digest()]), privateKey)
-	const authBody = {
-		type: 'connect', protocol: 'smart-account-kit', keyId, contractId: WALLET,
-		response: {
-			id: keyId, rawId: keyId, type: 'public-key', clientExtensionResults: {},
+	// Each login signs a freshly issued web signin challenge.
+	const login = async (extra: Record<string, unknown> = {}) => {
+		const { challengeId, challenge } = await issueAuthChallenge(env.SMOL_D1, { purpose: 'signin', channel: 'web' })
+		const clientData = Buffer.from(JSON.stringify({ type: 'webauthn.get', origin, challenge }))
+		const signature = sign('sha256', Buffer.concat([authenticatorData, createHash('sha256').update(clientData).digest()]), privateKey)
+		return send('/login', {
+			type: 'connect', protocol: 'smart-account-kit', keyId, contractId: WALLET, challengeId,
 			response: {
-				authenticatorData: authenticatorData.toString('base64url'),
-				clientDataJSON: clientData.toString('base64url'),
-				signature: signature.toString('base64url'),
+				id: keyId, rawId: keyId, type: 'public-key', clientExtensionResults: {},
+				response: {
+					authenticatorData: authenticatorData.toString('base64url'),
+					clientDataJSON: clientData.toString('base64url'),
+					signature: signature.toString('base64url'),
+				},
 			},
-		},
+			...extra,
+		}, undefined, { Origin: origin })
 	}
 	const ids = contractDataKey(WALLET, storageKey('Ids', storageKey('Default')))
 	const rule = (id: number) => contractDataKey(WALLET, storageKey('Signers', xdr.ScVal.scvU32(id)))
@@ -560,7 +564,7 @@ test('mainnet login accepts archived signers for both protocols and rejects test
 		throw new Error('Testnet RPC must never be called')
 	}) as typeof fetch
 	try {
-		const response = await send('/login', authBody, undefined, { Origin: origin })
+		const response = await login()
 		assert.equal(response.status, 200)
 		assert.equal(response.headers.get('Cache-Control'), 'no-store')
 		assert.deepEqual(mainnet, [[1, undefined], [200, LEDGER], [1, LEDGER]])
@@ -568,11 +572,11 @@ test('mainnet login accepts archived signers for both protocols and rejects test
 
 		for (const ttl of [0, LEDGER - 1]) {
 			for (const signer of entries) signer.liveUntilLedgerSeq = ttl
-			assert.equal((await send('/login', authBody, undefined, { Origin: origin })).status, 200)
-			assert.equal((await send('/login', { ...authBody, protocol: 'passkey-kit' }, undefined, { Origin: origin })).status, 200)
+			assert.equal((await login()).status, 200)
+			assert.equal((await login({ protocol: 'passkey-kit' })).status, 200)
 		}
 		mainnet.length = 0
-		assert.equal((await send('/login', { ...authBody, network: 'testnet' }, undefined, { Origin: origin })).status, 400)
+		assert.equal((await login({ network: 'testnet' })).status, 400)
 		assert.equal(testnet.length, 0)
 		assert.equal(mainnet.length, 0)
 	} finally {
