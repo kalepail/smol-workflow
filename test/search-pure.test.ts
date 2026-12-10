@@ -206,6 +206,18 @@ test('parseSearchHints reads lyric presence, brightness, energy, and key (includ
 
 	const combined = parseSearchHints('bright high energy instrumental in minor')
 	assert.deepEqual([combined.brightness, combined.energy, combined.instrumental, combined.modality], ['bright', 'high', true, 'minor'])
+
+	// Negations, word boundaries, and title words must not invert or falsely trigger hints
+	for (const q of ['jazz without vocals', 'chill beats no vocals', 'no singing please', 'instrumental, no vocals']) {
+		const h = parseSearchHints(q)
+		assert.equal(h.instrumental, true, q)
+		assert.deepEqual(h.lyricPresence, ['instrumental'], q)
+	}
+	for (const q of ['Coldplay', 'swarm', 'gentleman', 'slowly', 'darkness', 'Major Tom', 'minor threat', 'not dark', 'not upbeat']) {
+		assert.deepEqual(parseSearchHints(q), {}, q)
+	}
+	assert.deepEqual(key('melancholy minor key ballad'), ['minor', undefined])
+	assert.deepEqual(key('uplifting major key chorus'), ['major', undefined])
 })
 
 function matchesByModality(config: Partial<Record<Modality, string[]>>): Record<Modality, VectorizeMatches> {
