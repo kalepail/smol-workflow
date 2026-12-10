@@ -18,6 +18,19 @@ function parseExtraOrigins(extra?: string): string[] {
 		.filter((item) => /^https:\/\/[a-z0-9.-]+$/i.test(item))
 }
 
+const SMOL_SUBDOMAIN_ORIGIN_RE =
+	/^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.smol\.xyz$/i
+
+/**
+ * Extract only valid HTTPS `*.smol.xyz` origins (no port/path) from EXTRA_CORS_ORIGINS
+ * for preview-subdomain WebAuthn verification under shared rpId `smol.xyz`.
+ */
+export function parseExtraSmolOrigins(extra?: string): string[] {
+	return parseExtraOrigins(extra)
+		.map((item) => item.toLowerCase())
+		.filter((item) => SMOL_SUBDOMAIN_ORIGIN_RE.test(item))
+}
+
 export function allowedCorsOrigin(
 	origin: string,
 	allowLocalhost = false,

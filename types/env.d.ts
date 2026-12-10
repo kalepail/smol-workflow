@@ -27,6 +27,7 @@ interface SmolSecrets {
 	LOGIN_CHALLENGE_MODE?: string
 	ADMIN_SECRET?: string
 	ALLOW_LOCALHOST_ORIGINS?: string
+	EXTRA_CORS_ORIGINS?: string
 	SK: string
 	/**
 	 * Mint kill switch, closed by default. Anything other than exactly 'true' makes POST /mint and
