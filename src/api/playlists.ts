@@ -4,6 +4,7 @@ import { catalogPagination, buildCursorWhereClause, paginate } from '../utils/pa
 import { playlistCacheTag } from '../utils/cache-tags'
 import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { publicCache } from '../utils/public-cache'
+import { loadUsernames } from '../utils/usernames'
 
 const playlists = new Hono<HonoEnv>()
 
@@ -42,17 +43,15 @@ export async function getPlaylist(c: Context<HonoEnv, '/:title'>) {
 	const { items: smolsFromDb, pagination } = paginate(results, limit, scope)
 
 	const addresses = [...new Set(smolsFromDb.map((smol) => smol.Address))].filter(Boolean)
-	const userReads: Promise<D1Result<User>>[] = []
-	for (let index = 0; index < addresses.length; index += 90) {
-		const chunk = addresses.slice(index, index + 90)
-		userReads.push(env.SMOL_D1.prepare(
-			`SELECT Username, Address FROM Users WHERE Address IN (${chunk.map(() => '?').join(',')})`
-		).bind(...chunk).all<User>())
+	const names = await loadUsernames(env, addresses)
+	const users: User[] = []
+	for (const address of addresses) {
+		const name = names.get(address)
+		if (name) users.push({ Username: name, Address: address })
 	}
-	const users = (await Promise.all(userReads)).flatMap(({ results }) => results)
 
 	const response = c.json({ smols: smolsFromDb, users, pagination })
-	response.headers.append('Cache-Tag', await playlistCacheTag(playlistTitle))
+	response.headers.append('Cache-Tag', `playlists,${await playlistCacheTag(playlistTitle)}`)
 	return response
 }
 playlists.get('/:title', publicCache, getPlaylist)

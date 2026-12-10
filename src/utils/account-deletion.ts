@@ -50,7 +50,15 @@ async function reconcileDeletingSong(db: D1Database, id: string, address: string
 
 async function cleanJob(env: Env, job: CleanupJob, lease: string): Promise<{ tags: string[]; pending?: boolean }> {
 	const id = job.target_id
-	if (job.kind === 'catalog') return { tags: ['public-smols', 'mixtapes', artistSmolsCacheTag(id)] }
+	if (job.kind === 'catalog') {
+		const data = JSON.parse(job.data) as { retainedSmolIds?: unknown }
+		const retainedTags = Array.isArray(data.retainedSmolIds)
+			? data.retainedSmolIds
+				.filter((smolId): smolId is string => typeof smolId === 'string' && smolId.length > 0)
+				.map((smolId) => `smol:${smolId}:anonymous`)
+			: []
+		return { tags: ['public-smols', 'mixtapes', 'playlists', artistSmolsCacheTag(id), ...retainedTags] }
+	}
 	if (job.kind === 'mixtape') return { tags: [`mixtape:${id}`] }
 	if (job.kind === 'pending') {
 		try {

@@ -11,6 +11,7 @@ import { parseAndroidOrigins } from '../utils/android-origins'
 import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
 import { readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
+import { parseUsername } from '../utils/username'
 import {
 	NATIVE_AUDIENCE, NATIVE_ISSUER, NATIVE_SESSION_SECONDS,
 	nativeAuthUnavailable, nativeSession, nativeSigningKey, requireNativeAuth, verifyNativeToken,
@@ -103,10 +104,11 @@ iosAuth.post('/auth/exchange', async (c) => {
 
 	let user: User
 	if (type === 'signup') {
-		const name = typeof username === 'string' ? username.trim() : ''
-		if (!/^[A-Za-z0-9_.-]{3,32}$/.test(name)) {
+		const parsedUsername = parseUsername(username)
+		if (!parsedUsername.ok) {
 			return c.json({ error: 'Invalid username', code: 'INVALID_USERNAME' }, 400)
 		}
+		const name = parsedUsername.username
 		const verification = await checked(() => verifyRegistrationResponse({
 			response: response as RegistrationResponseJSON, expectedChallenge: proof.challenge,
 			expectedOrigin: nativeExpectedOrigins(env), expectedRPID: AUTH_RP_ID,
@@ -139,10 +141,11 @@ iosAuth.post('/auth/exchange', async (c) => {
 	const consumed = 'EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ? AND consumption_id = ?)'
 	const session = db.prepare(`
 		INSERT INTO NativeSessions (sid, address, key_id, username, created_at, expires_at)
-		SELECT ?, ?, ?, ?, ?, ? WHERE ${consumed} AND EXISTS (SELECT 1 FROM Users WHERE Address = ?) AND NOT EXISTS (
+		SELECT ?, ?, ?, COALESCE((SELECT NULLIF(TRIM(Username), '') FROM Users WHERE "Address" = ?), ?), ?, ?
+		WHERE ${consumed} AND EXISTS (SELECT 1 FROM Users WHERE Address = ?) AND NOT EXISTS (
 			SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active'
 		)
-	`).bind(sid, user.address, keyId, user.username, new Date(now * 1000).toISOString(), expiresAt,
+	`).bind(sid, user.address, keyId, user.address, user.username, new Date(now * 1000).toISOString(), expiresAt,
 		challengeId, sid, user.address, user.address)
 	const results = await db.batch([
 		proof.claim(sid),
@@ -153,6 +156,7 @@ iosAuth.post('/auth/exchange', async (c) => {
 				.bind(user.address, user.username, keyId, user.publicKey, challengeId, sid, user.address),
 		] : []),
 		session,
+		db.prepare(`SELECT NULLIF(TRIM(Username), '') AS username FROM Users WHERE "Address" = ?`).bind(user.address),
 	]).catch((error: unknown) => {
 		if (type === 'signup' && /UNIQUE constraint failed/.test(String(error))) return null
 		throw error
@@ -160,8 +164,9 @@ iosAuth.post('/auth/exchange', async (c) => {
 
 	if (!results) return conflict()
 	if (results[0].meta.changes !== 1) invalidProof()
-	if (results.at(-1)?.meta.changes !== 1) return c.json({ error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' }, 403)
-	return c.json({ token, expiresAt, user: { address: user.address, keyId, username: user.username } })
+	if (results[results.length - 2]?.meta.changes !== 1) return c.json({ error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' }, 403)
+	const liveUsername = (results[results.length - 1]?.results[0] as { username?: string | null } | undefined)?.username ?? user.username
+	return c.json({ token, expiresAt, user: { address: user.address, keyId, username: liveUsername } })
 })
 
 async function revokeNativeSession(db: D1Database, sid: string, address: string) {

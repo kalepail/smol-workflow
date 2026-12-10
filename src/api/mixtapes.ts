@@ -19,13 +19,13 @@ import {
 	type SemanticDuplicateVerdict,
 } from '../utils/mixtape-visibility'
 import { adjudicateMixtapePair, MIXTAPE_DEDUPE_MODEL_SELECTOR, MIXTAPE_DEDUPE_PROMPT_VERSION } from '../ai/mixtape-dedupe'
+import { D1_IN_CHUNK_SIZE, loadUsernames } from '../utils/usernames'
 
 const mixtapes = new Hono<HonoEnv>()
 const MAX_MIXTAPE_TITLE_LENGTH = 120
 const MAX_MIXTAPE_DESC_LENGTH = 1000
 const MAX_MIXTAPE_SMOLS = 100
 const MAX_PUBLIC_LIST = 100
-const D1_IN_CHUNK_SIZE = 90
 const IDEMPOTENT_RETRY_WINDOW = '-15 minutes'
 const MAX_COHORT_ATTEMPTS = 3
 const DRAFT_ID = '__draft__'
@@ -75,6 +75,7 @@ export interface MixtapeDraftTrackView {
 	Id: string
 	Title: string
 	Address: string
+	Username: string | null
 	Public: number
 }
 
@@ -269,9 +270,14 @@ async function loadMixtapeDraftView(env: Env, address: string, viewer?: string):
 	if (!row) return { ...EMPTY_DRAFT_VIEW, Smols: [] }
 	const ids = parseStoredSmolIds(row.Smols)
 	const smolRows = ids.length ? await loadDraftSmolRows(env, ids, viewer) : new Map<string, MixtapeDraftTrackView>()
-	const smols = ids
+	const orderedRows = ids
 		.map((id) => smolRows.get(id))
 		.filter((track): track is MixtapeDraftTrackView => Boolean(track))
+	const names = await loadUsernames(env, orderedRows.map((track) => track.Address))
+	const smols = orderedRows.map((track) => ({
+		...track,
+		Username: names.get(track.Address) ?? null,
+	}))
 	return {
 		Title: row.Title ?? '',
 		Desc: row.Desc ?? '',
@@ -873,18 +879,20 @@ export async function getMixtapes(c: Context<HonoEnv, '/'>) {
 	const publicSmols = await loadPublicSmolRows(env, results.flatMap((row) => parseStoredSmolIds(row.Smols)), false, viewer)
 	const { decisions } = await deriveDecisions(results, publicSmols)
 
-	const list = results
+	const publicRows = results
 		.filter((row) => decisions.get(row.Id)?.visibility === 'public')
 		.slice(0, MAX_PUBLIC_LIST)
-		.map((row) => ({
-			Id: row.Id,
-			Title: row.Title,
-			Desc: row.Desc ?? '',
-			Smols: parseStoredSmolIds(row.Smols).filter((id) => publicSmols.has(id)),
-			Address: row.Address,
-			Created_At: row.Created_At,
-			Updated_At: row.Updated_At ?? row.Created_At,
-		}))
+	const names = await loadUsernames(env, publicRows.map((row) => row.Address))
+	const list = publicRows.map((row) => ({
+		Id: row.Id,
+		Title: row.Title,
+		Desc: row.Desc ?? '',
+		Smols: parseStoredSmolIds(row.Smols).filter((id) => publicSmols.has(id)),
+		Address: row.Address,
+		Username: names.get(row.Address) ?? null,
+		Created_At: row.Created_At,
+		Updated_At: row.Updated_At ?? row.Created_At,
+	}))
 
 	const response = c.json(list)
 	response.headers.append('Cache-Tag', 'mixtapes')
@@ -896,9 +904,16 @@ mixtapes.get('/', publicCache(), getMixtapes)
 export async function getMyMixtapes(c: Context<HonoEnv, '/mine'>) {
 	const sub = requireOwnerSub(c)
 	const rows = await loadOwnerRows(c.env, sub)
-	const publicSmols = await loadPublicSmolRows(c.env, rows.flatMap((row) => parseStoredSmolIds(row.Smols)), false, catalogViewer(c))
+	const [publicSmols, names] = await Promise.all([
+		loadPublicSmolRows(c.env, rows.flatMap((row) => parseStoredSmolIds(row.Smols)), false, catalogViewer(c)),
+		loadUsernames(c.env, [sub]),
+	])
 	const { decisions } = await deriveDecisions(rows, publicSmols)
-	return privateJson(c, rows.map((row) => ownerView(row, decisions.get(row.Id), publicSmols)))
+	const ownerUsername = names.get(sub) ?? null
+	return privateJson(c, rows.map((row) => ({
+		...ownerView(row, decisions.get(row.Id), publicSmols),
+		Username: ownerUsername,
+	})))
 }
 mixtapes.get('/mine', parseAuth, getMyMixtapes)
 
@@ -1448,12 +1463,17 @@ export async function getMixtape(c: Context<HonoEnv, '/:id'>) {
 	for (let i = 0; i < legacyIds.length; i += MAX_MIXTAPE_SMOLS) {
 		kvReads.push(env.SMOL_KV.get<SmolKVData>(legacyIds.slice(i, i + MAX_MIXTAPE_SMOLS), 'json'))
 	}
-	const kvData = new Map((await Promise.all(kvReads)).flatMap((chunk) => [...chunk]))
+	const [kvChunks, names] = await Promise.all([
+		Promise.all(kvReads),
+		loadUsernames(env, [mixtapeRow.Address, ...smolRows.map((row) => row.Address)]),
+	])
+	const kvData = new Map(kvChunks.flatMap((chunk) => [...chunk]))
 
 	const smolsWithKV = smolRows.map((row) => ({
 		Id: row.Id,
 		Title: row.Title,
 		Address: row.Address,
+		Username: names.get(row.Address) ?? null,
 		Mint_Token: row.Mint_Token,
 		Mint_Amm: row.Mint_Amm,
 		Song_1: row.Song_1,
@@ -1467,6 +1487,7 @@ export async function getMixtape(c: Context<HonoEnv, '/:id'>) {
 		Title: view.Title,
 		Desc: view.Desc,
 		Address: view.Address,
+		Username: names.get(view.Address) ?? null,
 		Created_At: view.Created_At,
 		Updated_At: view.Updated_At,
 		Smols: smolsWithKV,
@@ -1542,11 +1563,17 @@ async function updateMixtape(c: Context<HonoEnv>, mode: 'put' | 'patch') {
 	}
 
 	return await afterCommit(c, [id], async (purgeIds) => {
-		const cohort = await reevaluateOwnerCohort(env, sub, { subjectId: id, allowAi: true })
+		const [cohort, names] = await Promise.all([
+			reevaluateOwnerCohort(env, sub, { subjectId: id, allowAi: true }),
+			loadUsernames(env, [sub]),
+		])
 		cohort.changedIds.forEach((changed) => purgeIds.add(changed))
 		const result = cohortView(cohort, id)
 		if (!result) return concurrentDelete(c, id)
-		return privateJson(c, { ...writeReceipt(result.row, result.decision), mixtape: result.view })
+		return privateJson(c, {
+			...writeReceipt(result.row, result.decision),
+			mixtape: { ...result.view, Username: names.get(sub) ?? null },
+		})
 	})
 }
 
@@ -1623,11 +1650,18 @@ export async function restoreMixtape(c: Context<HonoEnv, '/:id/restore'>) {
 	}
 
 	return await afterCommit(c, [id], async (purgeIds) => {
-		const cohort = await reevaluateOwnerCohort(env, sub, { allowAi: false })
+		const [cohort, names] = await Promise.all([
+			reevaluateOwnerCohort(env, sub, { allowAi: false }),
+			loadUsernames(env, [sub]),
+		])
 		cohort.changedIds.forEach((changed) => purgeIds.add(changed))
 		const result = cohortView(cohort, id)
 		if (!result) return concurrentDelete(c, id, 'Mixtape was deleted concurrently after restore')
-		return privateJson(c, { ...writeReceipt(result.row, result.decision), restored: true, mixtape: result.view })
+		return privateJson(c, {
+			...writeReceipt(result.row, result.decision),
+			restored: true,
+			mixtape: { ...result.view, Username: names.get(sub) ?? null },
+		})
 	})
 }
 mixtapes.post('/:id/restore', parseAuth, restoreMixtape)
@@ -1711,7 +1745,10 @@ export async function mergeMixtape(c: Context<HonoEnv, '/:id/merge'>) {
 	}
 
 	return await afterCommit(c, [sourceId, targetId], async (purgeIds) => {
-		const cohort = await reevaluateOwnerCohort(env, sub, { allowAi: false })
+		const [cohort, names] = await Promise.all([
+			reevaluateOwnerCohort(env, sub, { allowAi: false }),
+			loadUsernames(env, [sub]),
+		])
 		cohort.changedIds.forEach((changed) => purgeIds.add(changed))
 		// The merge itself committed (source tombstoned); a target deleted right afterwards is an
 		// expected owner race, reported explicitly rather than as a server error.
@@ -1721,7 +1758,7 @@ export async function mergeMixtape(c: Context<HonoEnv, '/:id/merge'>) {
 			mergedId: sourceId,
 			addedCount: added.length,
 			totalTracks: merged.length,
-			target: result?.view ?? null,
+			target: result ? { ...result.view, Username: names.get(sub) ?? null } : null,
 			...(result ? {} : { targetDeletedConcurrently: true }),
 		})
 	})

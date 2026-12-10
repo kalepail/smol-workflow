@@ -207,7 +207,10 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 			FROM Smols s WHERE s.Id IN (${unminted})`),
 		enqueue('pending', `SELECT id AS target_id, json_object('address', ?1) AS data FROM (${pending})`),
 		enqueue('mixtape', "SELECT Id AS target_id, '{}' AS data FROM Mixtapes WHERE Address = ?1"),
-		enqueue('catalog', `SELECT ?1 AS target_id, '{}' AS data
+		enqueue('catalog', `SELECT ?1 AS target_id,
+			json_object(
+				'retainedSmolIds', (SELECT json_group_array(Id) FROM Smols WHERE Address = ?1 AND (Mint_Token IS NOT NULL OR Mint_Amm IS NOT NULL))
+			) AS data
 			WHERE EXISTS (SELECT 1 FROM Smols WHERE Address = ?1) OR EXISTS (SELECT 1 FROM Mixtapes WHERE Address = ?1)`),
 		db.prepare(`UPDATE NativeSessions SET revoked_at = ?4 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
 			.bind(address, receiptId, attemptId, now),

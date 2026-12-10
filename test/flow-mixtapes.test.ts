@@ -321,7 +321,7 @@ test('GET / vs GET /mine vs GET /:id: visibility, caching headers, and live Smol
 	assert.ok(list.body.some((m) => m.Id === PRE_PARTY))
 	assert.deepEqual(list.body.map((m) => m.Created_At), [...list.body.map((m) => m.Created_At)].sort().reverse(), 'newest first')
 	assert.equal(list.body.find((m) => m.Id === '807e0a11b827b1e3')!.Smols.length, 11, 'private song slots never exposed')
-	assert.deepEqual(Object.keys(list.body[0]).sort(), ['Address', 'Created_At', 'Desc', 'Id', 'Smols', 'Title', 'Updated_At'])
+	assert.deepEqual(Object.keys(list.body[0]).sort(), ['Address', 'Created_At', 'Desc', 'Id', 'Smols', 'Title', 'Updated_At', 'Username'])
 	assert.equal(list.res.headers.get('Cache-Control'), 'public, max-age=0, must-revalidate', 'browsers revalidate synchronously (no SWR window)')
 	assert.equal(list.res.headers.get('CDN-Cache-Control'), 'public, s-maxage=60, stale-while-revalidate=120', 'edge policy only')
 	assert.equal(list.res.headers.get('Cache-Tag'), null, 'clients never see Cache-Tag')

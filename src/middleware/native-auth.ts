@@ -33,9 +33,12 @@ export async function requireNativeAuth(c: Context<HonoEnv>, next: Next) {
 	if (!claims) return unauthorized()
 
 	const session = await c.env.SMOL_D1.prepare(`
-		SELECT ns.sid, ns.address, ns.key_id AS keyId, ns.username, ns.expires_at AS expiresAt
+		SELECT ns.sid, ns.address, ns.key_id AS keyId,
+			COALESCE(NULLIF(TRIM(u.Username), ''), ns.username) AS username,
+			ns.expires_at AS expiresAt
 		FROM NativeSessions ns
 		LEFT JOIN AccountStatus a ON a.address = ns.address
+		LEFT JOIN Users u ON u."Address" = ns.address
 		WHERE ns.sid = ? AND ns.address = ? AND ns.revoked_at IS NULL AND ns.expires_at > ?
 			AND (a.address IS NULL OR a.status = 'active')
 	`).bind(claims.sid, claims.sub, new Date().toISOString()).first<NonNullable<Variables['nativeSession']>>()

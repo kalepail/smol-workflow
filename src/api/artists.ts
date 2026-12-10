@@ -41,7 +41,14 @@ export async function getArtistSmols(c: Context<HonoEnv, '/:address/smols'>) {
 			ORDER BY s.Created_At DESC, s.Id DESC
 			LIMIT ?
 		`).bind(artistAddress, ...filter.bindings, ...cursorBindings, limit + 1).all<ArtistSmol>(),
-		env.SMOL_D1.prepare(`SELECT Username, Address FROM Users WHERE Address = ? LIMIT 1`)
+		env.SMOL_D1.prepare(`
+			SELECT CASE WHEN a.status = 'deleted' THEN 'Deleted account' ELSE NULLIF(TRIM(u.Username), '') END AS Username, ?1 AS Address
+			FROM (SELECT 1)
+			LEFT JOIN Users u ON u."Address" = ?1
+			LEFT JOIN AccountStatus a ON a.address = ?1
+			WHERE a.status = 'deleted' OR NULLIF(TRIM(u.Username), '') IS NOT NULL
+			LIMIT 1
+		`)
 			.bind(artistAddress)
 			.first<Artist>(),
 	])

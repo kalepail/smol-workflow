@@ -30,6 +30,7 @@ import {
 	refundGenerationQuota,
 	reserveGenerationQuota,
 } from '../utils/quota'
+import { USERNAME_COLUMN_SQL } from '../utils/username'
 
 const smols = new Hono<HonoEnv>()
 // Keep these in sync with smol-fe generation controls and provider payload limits.
@@ -39,6 +40,7 @@ const MAX_INSTRUMENTAL_PROMPT_LENGTH = 380
 interface SmolListItem {
 	Id: string
 	Address: string | null
+	Username: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -357,8 +359,10 @@ async function listSmols(c: Context<HonoEnv>, from: string, conditions: string, 
 	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `${conditions} AND ${filter.sql}`, 's.')
 	const native = c.get('native')
 	const { results } = await c.env.SMOL_D1.prepare(`
-		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public, s.Address${native ? ', u.Username' : ''}
-		FROM ${from}${native ? ' LEFT JOIN Users u ON u.Address = s.Address' : ''}
+		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public, s.Address, ${USERNAME_COLUMN_SQL}
+		FROM ${from}
+		LEFT JOIN Users u ON u."Address" = s."Address"
+		LEFT JOIN AccountStatus a ON a.address = s."Address"
 		WHERE ${where}
 		ORDER BY s.Created_At DESC, s.Id DESC
 		LIMIT ?
@@ -448,12 +452,18 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 		let username: string | null = null
 
 		const primaryMusicId = typeof smol_d1.Song_1 === 'string' && smol_d1.Song_1.trim() ? smol_d1.Song_1.trim() : null
-		const [kvResult, userRow, songHead, imageHead] = await Promise.all([
+		const [kvResult, userRow, statusRow, songHead, imageHead] = await Promise.all([
 			env.SMOL_KV.get(id, 'json') as Promise<Record<string, any> | null>,
 			smol_d1.Address
 				? env.SMOL_D1.prepare(`SELECT Username FROM Users WHERE "Address" = ?1`)
 					.bind(smol_d1.Address)
 					.first<{ Username?: string | null }>()
+					.catch(() => null)
+				: Promise.resolve(null),
+			smol_d1.Address
+				? env.SMOL_D1.prepare(`SELECT status FROM AccountStatus WHERE address = ?1`)
+					.bind(smol_d1.Address)
+					.first<{ status?: string | null }>()
 					.catch(() => null)
 				: Promise.resolve(null),
 			primaryMusicId && env.SMOL_BUCKET?.head
@@ -464,7 +474,9 @@ export async function getSmol(c: Context<HonoEnv, '/:id'>) {
 				: Promise.resolve(null),
 		])
 		smol_kv = kvResult
-		if (typeof userRow?.Username === 'string' && userRow.Username.trim()) {
+		if (statusRow?.status === 'deleted') {
+			username = 'Deleted account'
+		} else if (typeof userRow?.Username === 'string' && userRow.Username.trim()) {
 			username = userRow.Username.trim()
 		}
 

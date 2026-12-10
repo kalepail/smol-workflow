@@ -205,7 +205,7 @@ test('public list cache: warm HIT with request-matched CORS, unlisted origins by
 	assert.match(tag, /^playlist:[0-9a-f]{64}$/)
 	assert.equal(playlist.headers.get('Cache-Tag'), null)
 	assert.equal(edge.stats.putCalls, 2)
-	assert.deepEqual([...edge.entries.values()][1].headers.find(([name]) => name === 'cache-tag'), ['cache-tag', tag])
+	assert.deepEqual([...edge.entries.values()][1].headers.find(([name]) => name === 'cache-tag'), ['cache-tag', `playlists,${tag}`])
 
 	const failing = harness()
 	failing.env.SMOL_D1 = { prepare() { throw new Error('D1 secret internals') } } as unknown as D1Database

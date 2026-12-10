@@ -1,4 +1,5 @@
 import { catalogFilter } from './moderation'
+import { USERNAME_COLUMN_SQL } from './username'
 import { createHash } from 'node:crypto'
 import { HTTPException } from 'hono/http-exception'
 import { buildCursorWhereClause, paginate, type PaginationResponse } from './pagination'
@@ -147,6 +148,7 @@ export function extractTextGenerationContent(response: unknown): string | Record
 type SmolSearchRow = {
 	Id: string
 	Address: string | null
+	Username: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -194,6 +196,7 @@ export type SearchBackfillCronResult = {
 export type SearchResultItem = {
 	Id: string
 	Address: string | null
+	Username: string | null
 	Title: string
 	Song_1: string
 	Mint_Token: string | null
@@ -1757,9 +1760,11 @@ async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Prom
 	const placeholders = ids.map((_, index) => `?${index + 1}`).join(', ')
 	const filter = catalogFilter('Smols', viewer)
 	const rows = await env.SMOL_D1.prepare(`
-		SELECT Id, Address, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public
+		SELECT Smols.Id, Smols.Address, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public, ${USERNAME_COLUMN_SQL}
 		FROM Smols
-		WHERE Id IN (${placeholders}) AND ${filter.sql}
+		LEFT JOIN Users u ON u."Address" = Smols."Address"
+		LEFT JOIN AccountStatus a ON a.address = Smols."Address"
+		WHERE Smols.Id IN (${placeholders}) AND ${filter.sql}
 	`)
 		.bind(...ids, ...filter.bindings)
 		.all<SmolSearchRow>()
@@ -1907,6 +1912,7 @@ async function hydrateRankedCandidates(env: Env, ranked: RankedCandidate[], limi
 			results.push({
 				Id: row.Id,
 				Address: row.Address,
+				Username: row.Username ?? null,
 				Title: row.Title,
 				Song_1: row.Song_1,
 				Mint_Token: row.Mint_Token,

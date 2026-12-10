@@ -2,18 +2,28 @@ import { Context, Next } from 'hono'
 import { verify } from 'hono/jwt'
 import { getCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
-import type { HonoEnv } from '../types'
+import type { HonoEnv, JWTPayload } from '../types'
 import { assertActiveAccount } from '../utils/account-status'
-import { NATIVE_AUDIENCE } from './native-auth'
 
-async function verifyJwtOrThrow(token: string, secret: string) {
+export async function verifyWebJwt(token: string, secret: string): Promise<JWTPayload | null> {
 	try {
 		const payload = await verify(token, secret, 'HS256')
-		if (payload.aud === NATIVE_AUDIENCE) throw new Error('Invalid token audience')
-		return payload
+		// Web tokens carry no `aud` claim at all. Reject native, foreign, null, or array audiences.
+		if ('aud' in payload && payload.aud !== undefined) return null
+		if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null
+		if (typeof payload.key !== 'string' || !payload.key.trim()) return null
+		if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return null
+		if (payload.exp <= Math.floor(Date.now() / 1000)) return null
+		return payload as unknown as JWTPayload
 	} catch {
-		throw new HTTPException(401, { message: 'Invalid token' })
+		return null
 	}
+}
+
+async function verifyJwtOrThrow(token: string, secret: string) {
+	const payload = await verifyWebJwt(token, secret)
+	if (!payload) throw new HTTPException(401, { message: 'Invalid token' })
+	return payload
 }
 
 function extractAdminSecret(c: Context<HonoEnv>): string | null {

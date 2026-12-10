@@ -790,7 +790,22 @@ test('GET /session returns verified identity, stays private no-store, and clears
 		assert.deepEqual(await stale.json(), { authenticated: false, contractId: null, keyId: null, username: null })
 
 		const owner = derivePasskeyKitContractId(Buffer.from('session-user-cred'))
-		const token = await createAuthToken(owner, SECRET, 'tyler')
+		const token = await createAuthToken(owner, SECRET, 'stale-jwt-name')
+
+		// Legacy active account with no Users row returns username: null (never 'Smol' or stale JWT usr).
+		const missingRow = await request('/session', { headers: { Cookie: `smol_token=${token}` } })
+		assert.equal(missingRow.status, 200)
+		assert.equal(missingRow.headers.get('Cache-Control'), 'private, no-store')
+		assert.equal(missingRow.headers.get('Set-Cookie'), null)
+		assert.deepEqual(await missingRow.json(), {
+			authenticated: true,
+			contractId: owner,
+			keyId: 'test-key-id',
+			username: null,
+		})
+
+		// Once a Users row exists, GET /session reads the live D1 username even if JWT usr differs.
+		db.prepare('INSERT INTO Users ("Address", Username) VALUES (?, ?)').run(owner, 'tyler')
 		const authed = await request('/session', { headers: { Cookie: `smol_token=${token}` } })
 		assert.equal(authed.status, 200)
 		assert.equal(authed.headers.get('Cache-Control'), 'private, no-store')

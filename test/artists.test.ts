@@ -49,7 +49,7 @@ function createEnv(options: {
 								return { results: (options.smols ?? []) as T[] }
 							},
 							first: async <T>() => {
-								assert.match(sql, /SELECT Username, Address FROM Users/)
+								assert.match(sql, /LEFT JOIN Users u ON u\."Address" = \?1/)
 								return (options.artist ?? null) as T | null
 							},
 							run: async () => ({ success: true }),

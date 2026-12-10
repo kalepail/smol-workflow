@@ -20,11 +20,22 @@ export function stripOriginSpecificHeaders(headers: Headers): Headers {
 	return clean
 }
 
+const CATALOG_EPOCH_PARAM = '__cat_epoch'
+
+async function readCatalogEpoch(env: Env | undefined): Promise<number | null> {
+	if (!env?.SMOL_D1) return null
+	try {
+		const row = await env.SMOL_D1.prepare('SELECT Epoch FROM MixtapeState WHERE Id = 1').first<{ Epoch: number }>()
+		return typeof row?.Epoch === 'number' ? row.Epoch : null
+	} catch {
+		return null
+	}
+}
+
 /**
- * Origin-neutral public list cache on `caches.default`. The key is the request URL alone (no Origin,
- * Cookie or Authorization: these routes never read them). A hit is re-wrapped with mutable headers so
- * the global `cors()` middleware applies the requester's own CORS headers on the way out. Requests
- * from unlisted origins bypass the cache, and only `200 GET` responses are stored.
+ * Origin-neutral public list cache on `caches.default`. The key is the request URL plus the
+ * committed catalog epoch captured BEFORE reading D1 (no Origin, Cookie or Authorization),
+ * preventing a pre-commit GET from refilling a purged key after a rename or account deletion.
  */
 export async function publicCache(c: Context<HonoEnv, string>, next: Next) {
 	const cache = edgeCache()
@@ -32,7 +43,11 @@ export async function publicCache(c: Context<HonoEnv, string>, next: Next) {
 	const isListedOrigin = !origin || allowedCorsOrigin(origin, c.env.ALLOW_LOCALHOST_ORIGINS === 'true') !== null
 	if (!cache || !isListedOrigin) return next()
 
-	const key = new Request(c.req.url, { method: 'GET' })
+	const epoch = await readCatalogEpoch(c.env)
+	const keyUrl = new URL(c.req.url)
+	keyUrl.searchParams.delete(CATALOG_EPOCH_PARAM)
+	if (epoch !== null) keyUrl.searchParams.set(CATALOG_EPOCH_PARAM, String(epoch))
+	const key = new Request(keyUrl.toString(), { method: 'GET' })
 	const hit = await cache.match(key)
 	if (hit) {
 		return new Response(hit.body, { status: hit.status, headers: stripOriginSpecificHeaders(hit.headers) })

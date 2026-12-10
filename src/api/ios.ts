@@ -4,6 +4,7 @@ import { optionalNativeAuth, requireNativeAuth } from '../middleware/native-auth
 import { getPendingSmols } from '../utils/pending-smols'
 import iosAuth from './ios-auth'
 import iosSafety from './ios-safety'
+import { updateUsername } from './account'
 import {
 	createNativeGeneration, deleteSmol, getCreated, getGenerationReceipt, getLiked, getSmol, getSmols,
 	retrySmol, swapSmol, setSmolVisibility,
@@ -36,6 +37,7 @@ ios.get('/config', (c) => c.json({
 }))
 ios.route('/', iosAuth)
 ios.route('/', iosSafety)
+ios.patch('/account/username', requireNativeAuth, updateUsername)
 
 ios.get('/smols', optionalNativeAuth, getSmols)
 ios.get('/smols/:id', optionalNativeAuth, getSmol)

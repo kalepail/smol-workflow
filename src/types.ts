@@ -11,7 +11,8 @@ export type Variables = {
 export type JWTPayload = {
 	sub: string
 	key: string
-	usr: string
+	/** @deprecated Live username is read from D1 `Users.Username`; kept for one release on login cookies for rollback safety. */
+	usr?: string
 	exp: number
 }
 

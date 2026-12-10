@@ -4,7 +4,8 @@ import { sign } from 'hono/jwt'
 import { getCookie, setCookie } from 'hono/cookie'
 import { StrKey } from '@stellar/stellar-sdk/base'
 import type { HonoEnv } from '../types'
-import { optionalAuth } from '../middleware/auth'
+import { parseAuth, verifyWebJwt } from '../middleware/auth'
+import { updateUsername } from './account'
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server'
 import {
 	assertContractUndeployed,
@@ -17,15 +18,17 @@ import {
 import { bytesEqual } from '../utils/bytes'
 import { AUTH_ORIGIN, issueAuthChallenge, prepareAuthChallenge } from '../utils/auth-challenges'
 import { assertActiveAccount } from '../utils/account-status'
-import { readJsonBody } from '../utils/http'
+import { privateNoStore, readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
+import { displayUsername, parseUsername, USERNAME_HELP_MESSAGE } from '../utils/username'
 
 const auth = new Hono<HonoEnv>()
 
-function withNoStore(response: Response, cacheControl = 'no-store'): Response {
+function withNoStore(response: Response, cacheControl = 'no-store', addVary = false): Response {
 	const headers = new Headers(response.headers)
 	headers.set('Cache-Control', cacheControl)
 	headers.set('CDN-Cache-Control', 'no-store')
+	if (addVary) headers.set('Vary', 'Cookie, Authorization')
 	return new Response(response.body, {
 		status: response.status,
 		statusText: response.statusText,
@@ -34,19 +37,28 @@ function withNoStore(response: Response, cacheControl = 'no-store'): Response {
 }
 
 async function enforceAuthNoStore(c: Context<HonoEnv, string>, next: Next) {
-	const cacheControl = c.req.path === '/session' ? 'private, no-store' : 'no-store'
+	const isSession = c.req.path === '/session'
+	const cacheControl = isSession ? 'private, no-store' : 'no-store'
 	try {
 		await next()
 	} catch (err) {
 		if (err instanceof HTTPException) {
-			c.res = withNoStore(err.getResponse(), cacheControl)
+			c.res = withNoStore(err.getResponse(), cacheControl, isSession)
+			return
+		}
+		if (isSession) {
+			c.res = withNoStore(
+				Response.json({ error: 'Session temporarily unavailable' }, { status: 503 }),
+				cacheControl,
+				true,
+			)
 			return
 		}
 		throw err
 	}
 
 	if (c.res) {
-		c.res = withNoStore(c.res, cacheControl)
+		c.res = withNoStore(c.res, cacheControl, isSession)
 	}
 }
 
@@ -64,17 +76,38 @@ auth.post('/auth/challenge', enforceAuthNoStore, async (c) => {
 auth.use('/login', enforceAuthNoStore)
 auth.use('/logout', enforceAuthNoStore)
 auth.use('/session', enforceAuthNoStore)
+auth.patch('/account/username', privateNoStore, parseAuth, updateUsername)
 
-auth.get('/session', optionalAuth, async (c) => {
-	const payload = c.get('jwtPayload')
-	const contractId = typeof payload?.sub === 'string' && payload.sub ? payload.sub : null
-	const keyId = typeof payload?.key === 'string' && payload.key ? payload.key : null
+auth.get('/session', async (c) => {
+	const authHeader = c.req.header('Authorization')
+	const token = authHeader
+		? /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim()
+		: getCookie(c, 'smol_token')
+	const payload = token ? await verifyWebJwt(token, c.env.SECRET) : null
+	const contractId = payload?.sub && StrKey.isValidContract(payload.sub) ? payload.sub : null
+	const keyId = payload?.key ?? null
+
 	if (contractId && keyId) {
-		const username = typeof payload?.usr === 'string' && payload.usr ? payload.usr : null
-		return c.json({ authenticated: true, contractId, keyId, username })
+		let row: { username: string | null } | null
+		try {
+			row = await c.env.SMOL_D1.prepare(`
+				SELECT (SELECT NULLIF(TRIM(Username), '') FROM Users WHERE "Address" = ?1) AS username
+				WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')
+			`).bind(contractId).first<{ username: string | null }>()
+		} catch {
+			return c.json({ error: 'Session temporarily unavailable' }, 503)
+		}
+		if (row) {
+			return c.json({
+				authenticated: true,
+				contractId,
+				keyId,
+				username: displayUsername(row.username),
+			})
+		}
 	}
 
-	// Self-heal stale/expired/post-secret-rotation cookies on first verified check.
+	// Self-heal stale/expired/post-secret-rotation/deleted-account cookies on first verified check.
 	if (getCookie(c, 'smol_token')) {
 		setCookie(c, 'smol_token', 'noop', {
 			path: '/',
@@ -152,9 +185,11 @@ auth.post('/login', async (c) => {
 			) {
 				throw new HTTPException(400, { message: 'Missing or invalid registration fields' })
 			}
-			if (typeof username !== 'string') {
-				throw new HTTPException(400, { message: 'Missing username' })
+			const parsedUsername = parseUsername(username)
+			if (!parsedUsername.ok) {
+				throw new HTTPException(400, { message: USERNAME_HELP_MESSAGE })
 			}
+			username = parsedUsername.username
 
 			const normalizedKeyId = normalizeBase64UrlId(keyId)
 			const normalizedResponseId = normalizeBase64UrlId(response.id)
@@ -187,10 +222,18 @@ auth.post('/login', async (c) => {
 			await assertContractUndeployed(contractId, env.KALE_WORKER)
 
 			try {
-				await env.SMOL_D1.prepare(`INSERT INTO Users ("Address", Username) VALUES (?1, ?2)`)
+				const inserted = await env.SMOL_D1.prepare(`
+					INSERT INTO Users ("Address", Username)
+					SELECT ?1, ?2
+					WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')
+				`)
 					.bind(contractId, username)
 					.run()
+				if (inserted.meta.changes === 0) {
+					throw new HTTPException(403, { message: 'Account unavailable' })
+				}
 			} catch (err) {
+				if (err instanceof HTTPException) throw err
 				const message = err instanceof Error ? err.message : String(err)
 				if (/UNIQUE constraint failed/i.test(message)) {
 					throw new HTTPException(409, { message: 'Account already exists; please sign in instead' })
@@ -232,7 +275,7 @@ auth.post('/login', async (c) => {
 			}
 			await proof.consume()
 			await assertActiveAccount(env.SMOL_D1, contractId)
-			username = user?.Username ?? 'Smol'
+			username = displayUsername(user?.Username)
 			verifiedContractId = contractId
 			break
 		}
@@ -240,12 +283,14 @@ auth.post('/login', async (c) => {
 			throw new HTTPException(400, { message: 'Invalid type' })
 	}
 
-	const payload = {
+	const payload: Record<string, unknown> = {
 		iat: Math.floor(Date.now() / 1000),
 		sub: verifiedContractId,
 		key: verifiedKeyId,
-		usr: username,
 		exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30, // Token expires in 30 days
+	}
+	if (typeof username === 'string' && username) {
+		payload.usr = username
 	}
 	const token = await sign(payload, env.SECRET)
 
