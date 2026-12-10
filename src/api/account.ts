@@ -144,11 +144,6 @@ export async function updateUsername(c: Context<HonoEnv>) {
 				SELECT 1 FROM Mixtapes
 				WHERE "Address" = ?1 AND Deleted_At IS NULL AND Visibility != 'deleted'
 			)
-			OR EXISTS (
-				SELECT 1 FROM MixtapeMember mm
-				JOIN Smols s ON s.Id = mm.smol_id
-				WHERE s."Address" = ?1 AND s.Public = 1
-			)
 		)
 	`).bind(address)
 

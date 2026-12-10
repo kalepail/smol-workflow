@@ -1865,3 +1865,71 @@ test('server mixtape draft cart: atomic add/remove, partial PATCH, private flagg
 	assert.equal(discarded.body.cleared, true)
 	assert.deepEqual((await h.json('/mixtapes/draft', { as: NEW_OWNER })).body.Smols, [])
 })
+
+test('server draft PATCH validates smol IDs without leaking private tracks, and publish clears drafts with hidden stale IDs', async () => {
+	const h = buildHarness()
+
+	// Seed a private song that was never added to the caller's draft.
+	h.write('UPDATE Smols SET Public = 0 WHERE Id = ?', SYN(7))
+
+	// PATCH rejects/drops nonexistent IDs and unowned private tracks (no metadata leak).
+	const patched = await h.json('/mixtapes/draft', {
+		method: 'PATCH',
+		as: NEW_OWNER,
+		body: { smols: ['does-not-exist', SYN(7), SYN(1)] },
+	})
+	assert.equal(patched.status, 200)
+	assert.deepEqual(patched.body.draft.Smols.map((s: any) => s.Id), [SYN(1)])
+
+	// A track added while public and later flipped private stays reorderable via PATCH.
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(2) } })
+	h.write('UPDATE Smols SET Public = 0 WHERE Id = ?', SYN(2))
+	const reordered = await h.json('/mixtapes/draft', {
+		method: 'PATCH',
+		as: NEW_OWNER,
+		body: { smols: [SYN(2), SYN(1)] },
+	})
+	assert.equal(reordered.status, 200)
+	assert.deepEqual(
+		reordered.body.draft.Smols.map((s: any) => [s.Id, s.Public]),
+		[[SYN(2), 0], [SYN(1), 1]],
+	)
+	h.write('UPDATE Smols SET Public = 1 WHERE Id = ?', SYN(2))
+	h.write('UPDATE Smols SET Public = 1 WHERE Id = ?', SYN(7))
+
+	// Publish with clearDraft: true clears the draft even if a stored ID was later deleted/removed.
+	await h.json('/mixtapes/draft', { method: 'DELETE', as: NEW_OWNER })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(1) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(2) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(3) } })
+	h.write('DELETE FROM Smols WHERE Id = ?', SYN(2))
+
+	const visibleBeforePublish = await h.json('/mixtapes/draft', { as: NEW_OWNER })
+	assert.deepEqual(visibleBeforePublish.body.Smols.map((s: any) => s.Id), [SYN(1), SYN(3)])
+
+	const published = await h.json('/mixtapes', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { title: 'Untitled mixtape', desc: '', smols: [SYN(1), SYN(3)], clearDraft: true },
+	})
+	assert.equal(published.status, 201)
+	assert.equal(published.body.draftCleared, true)
+	assert.deepEqual(published.body.draft.Smols, [])
+	assert.deepEqual((await h.json('/mixtapes/draft', { as: NEW_OWNER })).body.Smols, [])
+
+	// A real concurrent visible addition still keeps the draft intact even when a deleted ID is present.
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(4) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(5) } })
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(6) } })
+	h.write('DELETE FROM Smols WHERE Id = ?', SYN(5))
+	await h.json('/mixtapes/draft/tracks', { method: 'POST', as: NEW_OWNER, body: { smolId: SYN(8) } })
+
+	const kept = await h.json('/mixtapes', {
+		method: 'POST',
+		as: NEW_OWNER,
+		body: { title: 'Untitled mixtape', desc: '', smols: [SYN(4), SYN(6)], clearDraft: true },
+	})
+	assert.equal(kept.status, 201)
+	assert.equal(kept.body.draftCleared, false)
+	assert.deepEqual(kept.body.draft.Smols.map((s: any) => s.Id), [SYN(4), SYN(6), SYN(8)])
+})

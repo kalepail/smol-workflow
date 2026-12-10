@@ -42,15 +42,17 @@ src/
 │   ├── elevenlabs.ts        # ElevenLabs Music v2.5 via Cloudflare AI Gateway BYOK -> R2
 │   └── mixtape-dedupe.ts    # Tier 2 clef-flash mixtape uniqueness tie-breaker (fail-open)
 ├── api/
-│   ├── auth.ts              # POST /login, POST /logout
+│   ├── auth.ts              # POST /login, POST /logout, GET /session, PATCH /account/username
+│   ├── account.ts           # Self-serve display-name upsert, epoch bump, and cache purge
+│   ├── ios.ts               # Native /v1/ios/* bearer API (auth, drafts, account, safety)
 │   ├── smols.ts             # CRUD, provider create/retry, guarded 1-/2-track swap, bulk delete
 │   ├── media.ts             # RFC 9110 Range/206, HEAD, ETag/If-Range, edge cache, play counting
 │   ├── mint.ts              # Deduped single & batch Stellar mint submission + mint status
 │   ├── chain.ts             # Authenticated mainnet chain snapshot (SAC/pool/balance/quotes)
 │   ├── quota.ts             # Authenticated quota snapshot
-│   ├── plays.ts             # Play beacon (no-op in `server` mode, counted in `beacon` mode)
+│   ├── plays.ts             # Play beacon (counted in `beacon` mode)
 │   ├── likes.ts             # Likes endpoints
-│   ├── mixtapes.ts          # Mixtape lifecycle: public reads + owner CRUD, restore, merge
+│   ├── mixtapes.ts          # Mixtape lifecycle: public reads + server draft cart + owner CRUD, restore, merge
 │   ├── playlists.ts         # Playlist reads
 │   ├── artists.ts           # Artist public Smols
 │   └── search.ts            # Semantic search, similar tracks, admin backfill/reconcile
@@ -70,14 +72,18 @@ migrations/
 ├── 0001_smol_music_providers.sql        # Nullable Song_2 + Requested_Provider / Actual_Provider
 ├── 0002_mixtapes_lifecycle.sql          # Mixtape soft delete, merge, derived visibility
 ├── 0003_storage_query_optimization.sql  # Smols.Tags + minted/playlist indexes
-└── 0004_users_address_unique.sql        # Unique Users.Address
+├── 0004_users_address_unique.sql        # Unique Users.Address
+├── 0005_ios_native.sql                  # Native sessions, challenges, reports, blocks, account status
+├── 0006_ios_wire_fixes.sql              # Native wire/play receipt hardening
+└── 0007_mixtape_drafts.sql              # Per-user server-backed MixtapeDrafts cart table
 ```
 
 ## API Endpoints
 
-### Auth
+### Auth & Account
 - `POST /login` — Passkey registration (`create`) or authentication (`connect`) across `smol.xyz` and `noot.smol.xyz` (plus local dev hosts when `ALLOW_LOCALHOST_ORIGINS=true`)
 - `POST /logout` — Clear `smol_token` cookie
+- `PATCH /account/username` (and `PATCH /v1/ios/account/username`) — Authenticated self-serve display-name upsert (`Users.Username`), global catalog epoch bump, and cache purge (`private, no-store`)
 
 ### Smols
 - `GET /` — List public Smols (cursor-paginated)
@@ -97,6 +103,7 @@ migrations/
 - `GET /likes`, `PUT /likes/:id` — User likes
 - `GET /playlist/:title` — Public playlist feed
 - `GET /mixtapes`, `GET /mixtapes/:id` — Public mixtapes (derived visibility)
+- `GET`/`PATCH`/`DELETE /mixtapes/draft`, `POST /mixtapes/draft/tracks`, `DELETE /mixtapes/draft/tracks/:smolId` (and `/v1/ios/mixtapes/draft*`) — Per-user server-backed mixtape draft cart (`private, no-store`)
 - `GET /mixtapes/mine`, `POST /mixtapes/check-uniqueness`, `POST /mixtapes`, `PUT`/`PATCH`/`DELETE /mixtapes/:id`, `POST /mixtapes/:id/restore`, `POST /mixtapes/:id/merge` — Owner mixtape management (soft delete, restore, merge)
 - `GET /artists/:address/smols` — Public artist feed
 - `GET /search`, `GET /search/:id/similar`, `POST /search/admin/{reindex/:id,backfill,reconcile}`, `GET /search/admin/backfill/status`, `GET /search/admin/dlq`, `POST /search/admin/dlq/replay` — Semantic search, indexing ops and DLQ record replay
@@ -108,7 +115,7 @@ migrations/
 ### Quota & Plays
 - `GET /quota` — Authenticated per-provider daily quota snapshot (`no-store`)
 - `POST /admin/quota-override` — Admin (`ADMIN_SECRET`, `private, no-store`): `{ address, action?: 'inspect' | 'set' | 'clear', classic?, elevenlabs?, burstPerMinute? }` inspects, replaces or clears one address's override stored in its `UserQuotaDO` and returns `{ override, limits, source }`
-- `GET /session` — Verified session check (`private, no-store`); returns `{ authenticated, contractId, keyId, username }` and clears stale/invalid `smol_token` cookies
+- `GET /session` — Verified session check (`private, no-store`); reads `Users.Username` live from D1, returns `{ authenticated, contractId, keyId, username }`, and clears stale/invalid `smol_token` cookies
 - `POST /plays/:musicId` — Deduped, rate-limited play beacon (`Plays` increment; media GETs never touch D1)
 
 ## Bindings, Vars & Secrets

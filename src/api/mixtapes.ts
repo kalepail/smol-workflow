@@ -334,8 +334,13 @@ async function maybeClearPublishedDraft(
 	).bind(address).first<MixtapeDraftRow>()
 	if (!row) return { draftCleared: true, draft: { ...EMPTY_DRAFT_VIEW, Smols: [] } }
 
+	const storedIds = parseStoredSmolIds(row.Smols)
+	const visibleRows = storedIds.length
+		? await loadDraftSmolRows(env, storedIds, viewer)
+		: new Map<string, MixtapeDraftTrackView>()
+	const visibleSmols = storedIds.filter((id) => visibleRows.has(id)).join(',')
 	const draftEffectiveTitle = row.Title.trim() || 'Untitled mixtape'
-	const samePayload = row.Smols === publishedSmols
+	const samePayload = visibleSmols === publishedSmols
 		&& normalizeMixtapeText(draftEffectiveTitle) === normalizeMixtapeText(publishedTitle)
 		&& normalizeMixtapeText(row.Desc) === normalizeMixtapeText(publishedDesc)
 
@@ -1026,9 +1031,30 @@ export async function patchMixtapeDraft(c: Context<HonoEnv, '/draft'>) {
 		throw new HTTPException(400, { message: 'Nothing to update' })
 	}
 
+	const viewer = catalogViewer(c)
 	const title = hasTitle ? parseDraftTitle(body.title) : null
 	const desc = hasDesc ? parseDesc(body.desc) : null
-	const smols = hasSmols ? parseRequestedSmolIds(body.smols, { allowEmpty: true }).join(',') : null
+	let smols: string | null = null
+	if (hasSmols) {
+		const requestedIds = parseRequestedSmolIds(body.smols, { allowEmpty: true })
+		if (requestedIds.length === 0) {
+			smols = ''
+		} else {
+			const [publicRows, existingRow] = await Promise.all([
+				loadPublicSmolRows(env, requestedIds, false, viewer),
+				env.SMOL_D1.prepare('SELECT Smols FROM MixtapeDrafts WHERE "Address" = ?1')
+					.bind(sub).first<{ Smols: string }>(),
+			])
+			const existingIds = new Set(existingRow ? parseStoredSmolIds(existingRow.Smols) : [])
+			const existingNonPublic = requestedIds.filter((id) => !publicRows.has(id) && existingIds.has(id))
+			const existingDraftRows = existingNonPublic.length
+				? await loadDraftSmolRows(env, existingNonPublic, viewer)
+				: new Map<string, MixtapeDraftTrackView>()
+			smols = requestedIds
+				.filter((id) => publicRows.has(id) || existingDraftRows.has(id))
+				.join(',')
+		}
+	}
 
 	await env.SMOL_D1.batch([
 		env.SMOL_D1.prepare(`
@@ -1046,7 +1072,7 @@ export async function patchMixtapeDraft(c: Context<HonoEnv, '/draft'>) {
 		`).bind(sub),
 	])
 
-	const draft = await loadMixtapeDraftView(env, sub, catalogViewer(c))
+	const draft = await loadMixtapeDraftView(env, sub, viewer)
 	return privateJson(c, { draft })
 }
 mixtapes.patch('/draft', parseAuth, patchMixtapeDraft)

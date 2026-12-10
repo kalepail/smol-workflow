@@ -626,6 +626,7 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 test('the deletion challenge is a bearer-free receipt only after one concurrent approval commits', async (t) => {
 	const h = setup(t)
 	const owner = await h.signup()
+	h.db.prepare("INSERT INTO MixtapeDrafts (\"Address\", Title, Desc, Smols) VALUES (?, 'Draft', '', 'a')").run(owner.address)
 	const challenge = await h.challenge('delete-account', owner.token)
 	const receiptPath = `/v1/ios/account/deletions/${challenge.challengeId}`
 	assert.equal((await h.request(receiptPath)).status, 404)
@@ -655,6 +656,7 @@ test('the deletion challenge is a bearer-free receipt only after one concurrent 
 	assert.equal(receipt.status, 'deleted')
 	assert.deepEqual(await responses.find((res) => res.ok)!.json(), receipt)
 	assert.equal(h.db.prepare('SELECT COUNT(*) AS count FROM AccountDeletionReceipts').get()?.count, 1)
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS count FROM MixtapeDrafts WHERE "Address" = ?').get(owner.address)?.count, 0)
 })
 
 test('account deletion hides unresolved mint tracks and waits to erase failed mints or retain confirmed rows', async (t) => {
@@ -890,4 +892,52 @@ test('native projections and warm audio deny restricted verdicts and keyed detai
 		assert.equal(response.headers.get('Cache-Control'), 'private, no-store')
 	}
 	assert.equal(h.db.prepare("SELECT Views FROM Smols WHERE Id = 'extra'").get()?.Views, 1)
+})
+
+test('native /v1/ios/mixtapes/draft endpoints round-trip add, patch, remove, and clear', async (t) => {
+	const h = setup(t)
+	const owner = await h.signup()
+	h.smol('track-a', owner.address)
+	h.smol('track-b', owner.address)
+
+	assert.equal((await h.request('/v1/ios/mixtapes/draft')).status, 401)
+	const initial = await h.request('/v1/ios/mixtapes/draft', { token: owner.token })
+	assert.equal(initial.status, 200)
+	assert.deepEqual((await initial.json() as { Smols: unknown[] }).Smols, [])
+
+	const addedA = await h.request('/v1/ios/mixtapes/draft/tracks', {
+		method: 'POST', token: owner.token, body: { smolId: 'track-a' },
+	})
+	assert.equal(addedA.status, 200)
+	assert.equal((await addedA.json() as { added: boolean }).added, true)
+
+	await h.request('/v1/ios/mixtapes/draft/tracks', {
+		method: 'POST', token: owner.token, body: { smolId: 'track-b' },
+	})
+
+	const patched = await h.request('/v1/ios/mixtapes/draft', {
+		method: 'PATCH',
+		token: owner.token,
+		body: { title: 'Native Draft', desc: 'Synced', smols: ['track-b', 'track-a'] },
+	})
+	assert.equal(patched.status, 200)
+	const patchedBody = await patched.json() as { draft: { Title: string; Desc: string; Smols: Array<{ Id: string }> } }
+	assert.equal(patchedBody.draft.Title, 'Native Draft')
+	assert.deepEqual(patchedBody.draft.Smols.map((s) => s.Id), ['track-b', 'track-a'])
+
+	const removed = await h.request('/v1/ios/mixtapes/draft/tracks/track-b', {
+		method: 'DELETE', token: owner.token,
+	})
+	assert.equal(removed.status, 200)
+	assert.deepEqual((await removed.json() as { draft: { Smols: Array<{ Id: string }> } }).draft.Smols.map((s) => s.Id), ['track-a'])
+
+	const cleared = await h.request('/v1/ios/mixtapes/draft', {
+		method: 'DELETE', token: owner.token,
+	})
+	assert.equal(cleared.status, 200)
+	assert.equal((await cleared.json() as { cleared: boolean }).cleared, true)
+	assert.deepEqual(
+		(await (await h.request('/v1/ios/mixtapes/draft', { token: owner.token })).json() as { Smols: unknown[] }).Smols,
+		[],
+	)
 })

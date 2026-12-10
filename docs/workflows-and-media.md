@@ -52,6 +52,9 @@
 | `0002_mixtapes_lifecycle.sql` | Additive mixtape lifecycle columns (soft delete, merge target, derived visibility). Applied before the worker that reads them. |
 | `0003_storage_query_optimization.sql` | Adds `Smols.Tags` and partial/covering indexes for minted listings and playlists. |
 | `0004_users_address_unique.sql` | Unique index on `Users.Address`. |
+| `0005_ios_native.sql` | Native sessions, passkey challenges, reports, blocks, and account deletion status tables. |
+| `0006_ios_wire_fixes.sql` | Native play receipts and account deletion receipt hardening. |
+| `0007_mixtape_drafts.sql` | Per-user server-backed `MixtapeDrafts` table for cross-device unpublished mixtape carts. |
 
 - Workflow writes assume `0001` and `0003`: 1-track Smols store SQL `NULL` in `Song_2`, and a replayed publish fills `Tags` only where it is still `NULL`. `GET /:id` still normalizes legacy `''` to `null`.
 - The live `d1_migrations` ledger is seeded, so `wrangler d1 migrations apply smol-d1 --remote` is the normal path.
