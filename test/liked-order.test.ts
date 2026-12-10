@@ -67,7 +67,7 @@ function harness() {
 		const ctx = createMockExecutionContext()
 		const response = await app.fetch(new Request(`https://api.smol.xyz${path}`, {
 			method: options.method ?? 'GET',
-			headers: { Authorization: `Bearer ${await createAuthToken(options.sub ?? OWNER, SECRET)}` },
+			headers: { Authorization: `Bearer ${await createAuthToken(options.sub ?? OWNER, SECRET, 'tester', { db })}` },
 		}), env, ctx.ctx)
 		await ctx.flush()
 		return response

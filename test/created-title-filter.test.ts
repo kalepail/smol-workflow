@@ -40,7 +40,7 @@ function harness() {
 	async function created(query: string, sub = OWNER) {
 		const ctx = createMockExecutionContext()
 		const response = await app.fetch(new Request(`https://api.smol.xyz/created${query}`, {
-			headers: { Authorization: `Bearer ${await createAuthToken(sub, SECRET)}` },
+			headers: { Authorization: `Bearer ${await createAuthToken(sub, SECRET, 'tester', { db })}` },
 		}), env, ctx.ctx)
 		await ctx.flush()
 		assert.equal(response.headers.get('Cache-Control'), 'private, no-store', `${query} cache-control`)
@@ -137,7 +137,9 @@ test('GET /created: empty/whitespace q is unfiltered, over-long q is 400, anonym
 	const statementsBefore = h.stats.statements.length
 	const tooLong = await h.created(`?q=${'o'.repeat(101)}`)
 	assert.deepEqual([tooLong.status, tooLong.body], [400, { error: 'Query too long' }])
-	assert.match(h.stats.statements.slice(statementsBefore).join('\n'), /^SELECT 1 FROM AccountStatus[^\n]*$/)
+	const afterTooLong = h.stats.statements.slice(statementsBefore)
+	assert.equal(afterTooLong.length, 1)
+	assert.match(afterTooLong[0], /FROM WebSessions ws/)
 
 	const anonymous = await app.fetch(new Request('https://api.smol.xyz/created?q=one'), { SECRET } as unknown as Env, createMockExecutionContext().ctx)
 	assert.equal(anonymous.status, 401)

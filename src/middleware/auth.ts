@@ -2,28 +2,62 @@ import { Context, Next } from 'hono'
 import { verify } from 'hono/jwt'
 import { getCookie } from 'hono/cookie'
 import { HTTPException } from 'hono/http-exception'
-import type { HonoEnv, JWTPayload } from '../types'
-import { assertActiveAccount } from '../utils/account-status'
+import type { HonoEnv } from '../types'
+import {
+	attachRenewedWebSessionCookie,
+	renewWebSession,
+	shouldRenewWebSession,
+	verifyWebSessionInD1,
+	WEB_SESSION_COOKIE_NAME,
+	type WebJWTPayload,
+} from '../utils/web-sessions'
 
-export async function verifyWebJwt(token: string, secret: string): Promise<JWTPayload | null> {
+export async function verifyWebJwt(token: string, secret: string): Promise<WebJWTPayload | null> {
 	try {
 		const payload = await verify(token, secret, 'HS256')
 		// Web tokens carry no `aud` claim at all. Reject native, foreign, null, or array audiences.
 		if ('aud' in payload && payload.aud !== undefined) return null
+		if (typeof payload.sid !== 'string' || !payload.sid.trim()) return null
 		if (typeof payload.sub !== 'string' || !payload.sub.trim()) return null
 		if (typeof payload.key !== 'string' || !payload.key.trim()) return null
 		if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) return null
 		if (payload.exp <= Math.floor(Date.now() / 1000)) return null
-		return payload as unknown as JWTPayload
+		return payload as unknown as WebJWTPayload
 	} catch {
 		return null
 	}
 }
 
-async function verifyJwtOrThrow(token: string, secret: string) {
+async function verifyJwtOrThrow(token: string, secret: string): Promise<WebJWTPayload> {
 	const payload = await verifyWebJwt(token, secret)
 	if (!payload) throw new HTTPException(401, { message: 'Invalid token' })
 	return payload
+}
+
+export function extractWebToken(c: Context<HonoEnv>): { token: string; source: 'bearer' | 'cookie' } | null {
+	const authHeader = c.req.header('Authorization')
+	if (authHeader !== undefined) {
+		const token = /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim()
+		return token ? { token, source: 'bearer' } : null
+	}
+	const cookie = getCookie(c, WEB_SESSION_COOKIE_NAME)
+	return cookie ? { token: cookie, source: 'cookie' } : null
+}
+
+async function maybeRenewCookieSession(
+	c: Context<HonoEnv>,
+	payload: WebJWTPayload,
+	expiresAt: string,
+): Promise<void> {
+	if (!c.res || c.res.status === 401 || c.res.status === 403) return
+	const nowSeconds = Math.floor(Date.now() / 1000)
+	if (!shouldRenewWebSession(payload, expiresAt, nowSeconds)) return
+	try {
+		const renewed = await renewWebSession(c.env.SMOL_D1, payload, c.env.SECRET, nowSeconds)
+		if (renewed) attachRenewedWebSessionCookie(c, renewed)
+	} catch (error) {
+		console.warn('Web session renewal failed:', error instanceof Error ? error.name : 'UnknownError')
+	}
 }
 
 function extractAdminSecret(c: Context<HonoEnv>): string | null {
@@ -95,57 +129,69 @@ export async function requireAdmin(c: Context<HonoEnv, string>, next: Next) {
 
 /**
  * Required authentication middleware
- * Throws 401 if no valid user JWT is found
+ * Throws 401 if no valid unrevoked web session is found, or 403 for inactive accounts.
+ * Slides cookie sessions inside the trailing 7-day renewal window.
  */
 export async function parseAuth(c: Context<HonoEnv, string>, next: Next) {
 	const authHeader = c.req.header('Authorization')
+	let token: string
+	let source: 'bearer' | 'cookie'
 
 	if (authHeader) {
 		const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim())
-		const token = match?.[1]?.trim()
-
-		if (token) {
-			c.set('jwtPayload', await verifyJwtOrThrow(token, c.env.SECRET))
-		} else {
-			throw new HTTPException(401, { message: 'Invalid "Authorization" header' })
-		}
+		const bearer = match?.[1]?.trim()
+		if (!bearer) throw new HTTPException(401, { message: 'Invalid "Authorization" header' })
+		token = bearer
+		source = 'bearer'
 	} else {
-		const token = getCookie(c, 'smol_token')
-
-		if (token) {
-			c.set('jwtPayload', await verifyJwtOrThrow(token, c.env.SECRET))
-		} else {
-			throw new HTTPException(401, { message: 'Invalid "Cookie" token' })
-		}
+		const cookie = getCookie(c, WEB_SESSION_COOKIE_NAME)
+		if (!cookie) throw new HTTPException(401, { message: 'Invalid "Cookie" token' })
+		token = cookie
+		source = 'cookie'
 	}
 
-	const sub = c.get('jwtPayload')?.sub
-	if (sub) await assertActiveAccount(c.env.SMOL_D1, sub)
-	return next()
+	const payload = await verifyJwtOrThrow(token, c.env.SECRET)
+	const session = await verifyWebSessionInD1(c.env.SMOL_D1, payload)
+	if (!session.ok) {
+		if (session.reason === 'account_unavailable') {
+			throw new HTTPException(403, { message: 'Account unavailable' })
+		}
+		throw new HTTPException(401, { message: 'Invalid session' })
+	}
+
+	c.set('jwtPayload', payload)
+	await next()
+	if (source === 'cookie') {
+		await maybeRenewCookieSession(c, payload, session.expiresAt)
+	}
 }
 
 /**
  * Optional authentication middleware
- * Sets jwtPayload if token present but does not throw on missing/invalid tokens
+ * Sets jwtPayload if a valid unrevoked web session is present; does not throw on missing/invalid tokens.
+ * Slides cookie sessions inside the trailing 7-day renewal window.
  */
 export async function optionalAuth(c: Context<HonoEnv, string>, next: Next) {
-	const authHeader = c.req.header('Authorization')
-	// Same scheme parsing as parseAuth: case-insensitive `Bearer`, any whitespace.
-	const token = authHeader
-		? /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim()
-		: getCookie(c, 'smol_token')
+	const extracted = extractWebToken(c)
+	let authenticated: { payload: WebJWTPayload; expiresAt: string } | null = null
 
-	if (token) {
+	if (extracted) {
 		try {
-			const payload = await verifyJwtOrThrow(token, c.env.SECRET)
-			if (typeof payload.sub === 'string' && payload.sub) {
-				await assertActiveAccount(c.env.SMOL_D1, payload.sub)
-				c.set('jwtPayload', payload)
+			const payload = await verifyWebJwt(extracted.token, c.env.SECRET)
+			if (payload && typeof payload.sub === 'string' && payload.sub) {
+				const session = await verifyWebSessionInD1(c.env.SMOL_D1, payload)
+				if (session.ok) {
+					c.set('jwtPayload', payload)
+					authenticated = { payload, expiresAt: session.expiresAt }
+				}
 			}
 		} catch (error) {
 			if (!(error instanceof HTTPException)) throw error
 		}
 	}
 
-	return next()
+	await next()
+	if (authenticated && extracted?.source === 'cookie') {
+		await maybeRenewCookieSession(c, authenticated.payload, authenticated.expiresAt)
+	}
 }

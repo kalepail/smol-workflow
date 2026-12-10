@@ -88,7 +88,7 @@ function harness(kvInitial: Record<string, unknown> = {}) {
 	async function send(path: string, init: { method?: string; body?: unknown; sub?: string; headers?: Record<string, string> } = {}) {
 		const ctx = createMockExecutionContext()
 		const headers = new Headers(init.headers)
-		if (init.sub) headers.set('Authorization', `Bearer ${await createAuthToken(init.sub, SECRET)}`)
+		if (init.sub) headers.set('Authorization', `Bearer ${await createAuthToken(init.sub, SECRET, 'tester', { db })}`)
 		const body = init.body === undefined ? undefined : typeof init.body === 'string' ? init.body : JSON.stringify(init.body)
 		const response = await app.fetch(new Request(`https://api.smol.xyz${path}`, {
 			method: init.method ?? (body === undefined ? 'GET' : 'POST'), headers, body,
@@ -367,7 +367,7 @@ test('GET /:id exposes only the smol-fe allowlist of workflow state', async () =
 	const h = harness({ [id('a')]: steps })
 	h.smol(id('a'))
 	h.db.prepare('INSERT INTO Likes (Id, "Address") VALUES (?, ?)').run(id('a'), OWNER)
-	const response = await h.send(`/${id('a')}`, { headers: { Authorization: `bearer   ${await createAuthToken(OWNER, SECRET)}` } })
+	const response = await h.send(`/${id('a')}`, { headers: { Authorization: `bearer   ${await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })}` } })
 	const body = await response.json() as { kv_do: Record<string, unknown>; liked: boolean }
 	assert.equal(body.liked, true, 'optionalAuth accepts a case-insensitive Bearer scheme')
 	assert.deepEqual(body.kv_do, {

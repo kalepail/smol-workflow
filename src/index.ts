@@ -3,7 +3,7 @@ import { cors } from 'hono/cors'
 import { HTTPException } from 'hono/http-exception'
 import { SmolDurableObject, SmolState } from './do'
 import { UserQuotaDO } from './quota-do'
-import { ChallengeLimiterDO } from './challenge-limiter-do'
+import { RateLimiterDO } from './rate-limiter-do'
 import { Workflow } from './workflow'
 import { TxWorkflow } from './tx-workflow'
 import type { HonoEnv } from './types'
@@ -28,6 +28,7 @@ import plays from './api/plays'
 import { processSearchQueue, processSearchDLQ, runSearchBackfillCron } from './utils/search'
 import { allowedCorsOrigin } from './utils/cors'
 import { pruneAuthRecords } from './utils/auth-prune'
+import { pruneExpiredGenerationReceipts } from './utils/generation-receipts-prune'
 import { pruneExpiredMintBatchStatus } from './utils/mint-status-prune'
 import { drainAccountDeletionCleanup } from './utils/account-deletion'
 
@@ -124,7 +125,10 @@ const handler = {
 		ctx.waitUntil(pruneExpiredMintBatchStatus(env).catch((error) => {
 			console.warn('Mint status pruning failed:', error instanceof Error ? error.name : 'UnknownError')
 		}))
+		ctx.waitUntil(pruneExpiredGenerationReceipts(env.SMOL_D1).catch((error) => {
+			console.warn('Generation receipt pruning failed:', error instanceof Error ? error.name : 'UnknownError')
+		}))
 	},
 } satisfies ExportedHandler<Env>
 
-export { Workflow, TxWorkflow, SmolDurableObject, SmolState, UserQuotaDO, ChallengeLimiterDO, handler as default }
+export { Workflow, TxWorkflow, SmolDurableObject, SmolState, UserQuotaDO, RateLimiterDO, handler as default }

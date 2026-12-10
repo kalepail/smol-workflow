@@ -1,6 +1,7 @@
 import { Hono } from 'hono'
 import type { HonoEnv } from '../types'
 import { optionalNativeAuth, requireNativeAuth } from '../middleware/native-auth'
+import { limitMixtapeWrite, limitSearch, limitUsernameChange } from '../utils/rate-limit'
 import { getPendingSmols } from '../utils/pending-smols'
 import iosAuth from './ios-auth'
 import iosSafety from './ios-safety'
@@ -38,12 +39,12 @@ ios.get('/config', (c) => c.json({
 }))
 ios.route('/', iosAuth)
 ios.route('/', iosSafety)
-ios.patch('/account/username', requireNativeAuth, updateUsername)
+ios.patch('/account/username', requireNativeAuth, limitUsernameChange, updateUsername)
 
 ios.get('/smols', optionalNativeAuth, getSmols)
 ios.get('/smols/:id', optionalNativeAuth, getSmol)
-ios.get('/search', optionalNativeAuth, getSearch)
-ios.get('/search/:id/similar', optionalNativeAuth, getSimilar)
+ios.get('/search', optionalNativeAuth, limitSearch, getSearch)
+ios.get('/search/:id/similar', optionalNativeAuth, limitSearch, getSimilar)
 ios.post('/radio/:seedId', optionalNativeAuth, postStartRadio)
 ios.post('/radio/:seedId/next', optionalNativeAuth, postNextRadio)
 ios.get('/artists/:address/smols', optionalNativeAuth, getArtistSmols)
@@ -65,10 +66,10 @@ ios.delete('/mixtapes/draft/tracks/:smolId', requireNativeAuth, removeMixtapeDra
 ios.patch('/mixtapes/draft', requireNativeAuth, patchMixtapeDraft)
 ios.delete('/mixtapes/draft', requireNativeAuth, deleteMixtapeDraft)
 ios.get('/mixtapes/:id', optionalNativeAuth, getMixtape)
-ios.post('/mixtapes', requireNativeAuth, createMixtape)
+ios.post('/mixtapes', requireNativeAuth, limitMixtapeWrite, createMixtape)
 ios.post('/mixtapes/check-uniqueness', requireNativeAuth, checkMixtapeUniqueness)
-ios.put('/mixtapes/:id', requireNativeAuth, putMixtape)
-ios.patch('/mixtapes/:id', requireNativeAuth, patchMixtape)
+ios.put('/mixtapes/:id', requireNativeAuth, limitMixtapeWrite, putMixtape)
+ios.patch('/mixtapes/:id', requireNativeAuth, limitMixtapeWrite, patchMixtape)
 ios.delete('/mixtapes/:id', requireNativeAuth, deleteMixtape)
 ios.post('/mixtapes/:id/restore', requireNativeAuth, restoreMixtape)
 ios.post('/mixtapes/:id/merge', requireNativeAuth, mergeMixtape)

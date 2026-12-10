@@ -1,10 +1,9 @@
 import { type Context, Hono, type Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import { sign } from 'hono/jwt'
-import { getCookie, setCookie } from 'hono/cookie'
+import { getCookie } from 'hono/cookie'
 import { StrKey } from '@stellar/stellar-sdk/base'
 import type { HonoEnv } from '../types'
-import { parseAuth, verifyWebJwt } from '../middleware/auth'
+import { extractWebToken, parseAuth, verifyWebJwt } from '../middleware/auth'
 import { updateUsername } from './account'
 import type { AuthenticationResponseJSON, RegistrationResponseJSON } from '@simplewebauthn/server'
 import {
@@ -18,11 +17,21 @@ import {
 } from '../passkey'
 import { bytesEqual } from '../utils/bytes'
 import { issueAuthChallenge, limitChallengeIssuance, prepareAuthChallenge } from '../utils/auth-challenges'
+import { limitUsernameChange } from '../utils/rate-limit'
 import { parseExtraSmolOrigins } from '../utils/cors'
 import { assertActiveAccount } from '../utils/account-status'
 import { privateNoStore, readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
 import { displayUsername, parseUsername, USERNAME_HELP_MESSAGE } from '../utils/username'
+import {
+	clearWebSessionCookie,
+	createWebSession,
+	renewWebSession,
+	revokeWebSession,
+	setWebSessionCookie,
+	shouldRenewWebSession,
+	WEB_SESSION_COOKIE_NAME,
+} from '../utils/web-sessions'
 
 const auth = new Hono<HonoEnv>()
 
@@ -78,28 +87,54 @@ auth.post('/auth/challenge', enforceAuthNoStore, limitChallengeIssuance, async (
 auth.use('/login', enforceAuthNoStore)
 auth.use('/logout', enforceAuthNoStore)
 auth.use('/session', enforceAuthNoStore)
-auth.patch('/account/username', privateNoStore, parseAuth, updateUsername)
+auth.patch('/account/username', privateNoStore, parseAuth, limitUsernameChange, updateUsername)
 
 auth.get('/session', async (c) => {
-	const authHeader = c.req.header('Authorization')
-	const token = authHeader
-		? /^Bearer\s+(.+)$/i.exec(authHeader.trim())?.[1]?.trim()
-		: getCookie(c, 'smol_token')
-	const payload = token ? await verifyWebJwt(token, c.env.SECRET) : null
+	const extracted = extractWebToken(c)
+	const payload = extracted ? await verifyWebJwt(extracted.token, c.env.SECRET) : null
 	const contractId = payload?.sub && StrKey.isValidContract(payload.sub) ? payload.sub : null
 	const keyId = payload?.key ?? null
 
-	if (contractId && keyId) {
-		let row: { username: string | null } | null
+	if (payload && contractId && keyId) {
+		let row: {
+			username: string | null
+			keyId: string
+			expiresAt: string
+			revokedAt: string | null
+			accountStatus: string
+		} | null
 		try {
 			row = await c.env.SMOL_D1.prepare(`
-				SELECT (SELECT NULLIF(TRIM(Username), '') FROM Users WHERE "Address" = ?1) AS username
-				WHERE NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')
-			`).bind(contractId).first<{ username: string | null }>()
+				SELECT
+					(SELECT NULLIF(TRIM(Username), '') FROM Users WHERE "Address" = ?1) AS username,
+					ws.key_id AS keyId,
+					ws.expires_at AS expiresAt,
+					ws.revoked_at AS revokedAt,
+					COALESCE(a.status, 'active') AS accountStatus
+				FROM WebSessions ws
+				LEFT JOIN AccountStatus a ON a.address = ws.address
+				WHERE ws.sid = ?2 AND ws.address = ?1
+			`).bind(contractId, payload.sid).first()
 		} catch {
 			return c.json({ error: 'Session temporarily unavailable' }, 503)
 		}
-		if (row) {
+		const nowMs = Date.now()
+		const nowIso = new Date(nowMs).toISOString()
+		if (
+			row
+			&& row.accountStatus === 'active'
+			&& row.revokedAt === null
+			&& row.expiresAt > nowIso
+			&& row.keyId === keyId
+		) {
+			const nowSeconds = Math.floor(nowMs / 1000)
+			if (extracted?.source === 'cookie' && shouldRenewWebSession(payload, row.expiresAt, nowSeconds)) {
+				const renewed = await renewWebSession(c.env.SMOL_D1, payload, c.env.SECRET, nowSeconds).catch((err) => {
+					console.warn('Web session renewal failed:', err instanceof Error ? err.name : 'UnknownError')
+					return null
+				})
+				if (renewed) setWebSessionCookie(c, renewed)
+			}
 			return c.json({
 				authenticated: true,
 				contractId,
@@ -109,16 +144,9 @@ auth.get('/session', async (c) => {
 		}
 	}
 
-	// Self-heal stale/expired/post-secret-rotation/deleted-account cookies on first verified check.
-	if (getCookie(c, 'smol_token')) {
-		setCookie(c, 'smol_token', 'noop', {
-			path: '/',
-			httpOnly: true,
-			secure: true,
-			sameSite: 'Lax',
-			maxAge: 0,
-			domain: '.smol.xyz',
-		})
+	// Self-heal stale/expired/revoked/post-secret-rotation/deleted-account cookies on first verified check.
+	if (getCookie(c, WEB_SESSION_COOKIE_NAME)) {
+		clearWebSessionCookie(c)
 	}
 	return c.json({ authenticated: false, contractId: null, keyId: null, username: null })
 })
@@ -282,25 +310,13 @@ auth.post('/login', async (c) => {
 			throw new HTTPException(400, { message: 'Invalid type' })
 	}
 
-	const payload: Record<string, unknown> = {
-		iat: Math.floor(Date.now() / 1000),
-		sub: verifiedContractId,
-		key: verifiedKeyId,
-		exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 30, // Token expires in 30 days
-	}
-	if (typeof username === 'string' && username) {
-		payload.usr = username
-	}
-	const token = await sign(payload, env.SECRET)
+	const session = await createWebSession(env.SMOL_D1, {
+		address: verifiedContractId,
+		keyId: verifiedKeyId,
+		username: typeof username === 'string' && username ? username : null,
+	}, env.SECRET)
 
-	setCookie(c, 'smol_token', token, {
-		path: '/',
-		httpOnly: true,
-		secure: true,
-		sameSite: 'Lax',
-		maxAge: 60 * 60 * 24 * 30,
-		domain: '.smol.xyz',
-	})
+	setWebSessionCookie(c, session.token)
 
 	c.header('Cache-Control', 'no-store')
 	return c.json({
@@ -312,14 +328,14 @@ auth.post('/login', async (c) => {
 })
 
 auth.post('/logout', async (c) => {
-	setCookie(c, 'smol_token', 'noop', {
-		path: '/',
-		httpOnly: true,
-		secure: true,
-		sameSite: 'Lax',
-		maxAge: 0,
-		domain: '.smol.xyz',
-	})
+	const extracted = extractWebToken(c)
+	if (extracted) {
+		const payload = await verifyWebJwt(extracted.token, c.env.SECRET)
+		if (payload) {
+			await revokeWebSession(c.env.SMOL_D1, payload.sid, payload.sub)
+		}
+	}
+	clearWebSessionCookie(c)
 
 	c.header('Cache-Control', 'no-store')
 	return c.body(null, 204)

@@ -12,7 +12,7 @@ import { nativeSigningKey } from '../src/middleware/native-auth'
 import {
 	createAuthToken, createMockDoNamespace, createMockEdgeCache, createMockExecutionContext,
 	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, FAKE_PNG_B64,
-	openChallengeLimiter,
+	openRateLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -55,7 +55,7 @@ function setup(t: TestContext) {
 	const messages: SearchQueueMessage[] = []
 	const environment = {
 		SMOL_D1: d1, SMOL_KV: KV, SMOL_BUCKET: bucket.bucket, DURABLE_OBJECT: durable.namespace,
-		NATIVE_API_ENABLED: 'true', CHALLENGE_LIMITER: openChallengeLimiter,
+		NATIVE_API_ENABLED: 'true', RATE_LIMITER: openRateLimiter,
 		SECRET: secret, NATIVE_JWT_SECRET: nativeSecret, ADMIN_SECRET: adminSecret,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },
 		WORKFLOW: {
@@ -224,8 +224,8 @@ test('web login accepts only an issued web challenge, once, from an approved pas
 })
 
 function strictChallengeLimiter(t: TestContext, h: ReturnType<typeof setup>) {
-	const limiter = createMockUserQuotaNamespace(worker.ChallengeLimiterDO)
-	h.environment.CHALLENGE_LIMITER = limiter.namespace as unknown as Env['CHALLENGE_LIMITER']
+	const limiter = createMockUserQuotaNamespace(worker.RateLimiterDO)
+	h.environment.RATE_LIMITER = limiter.namespace as unknown as Env['RATE_LIMITER']
 	t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 10, 12) })
 	const issue = (path: string, ip = '203.0.113.7') => h.request(path, {
 		method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: { purpose: 'signin' },
@@ -285,11 +285,11 @@ test('challenge issuance: the sustained 10-minute window slides and an idle key 
 	assert.equal(next.headers.get('Retry-After'), '1')
 
 	const name = 'auth-challenge:203.0.113.7'
-	const instance = limiter.getInstance(name) as InstanceType<typeof worker.ChallengeLimiterDO>
+	const instance = limiter.getInstance(name) as InstanceType<typeof worker.RateLimiterDO>
 	const tables = () => limiter.instances.get(name)!.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all()
 	assert.equal(limiter.getAlarm(name), first + 600_000 + 600_000, 'the alarm follows the newest admitted hit')
 	await instance.alarm()
-	assert.equal(tables().length, 1, 'an early alarm keeps hits that are still in the window')
+	assert.equal(tables().length, 2, 'an early alarm keeps hits and metadata that are still in the window')
 	assert.equal(limiter.getAlarm(name), first + 1_200_000)
 	t.mock.timers.tick(600_000)
 	await instance.alarm()
@@ -315,15 +315,15 @@ test('challenge issuance fails open when the limiter throws or stalls', async (t
 	const errors = t.mock.method(console, 'error', () => {})
 	const issue = (path: string) => h.request(path, { method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.7' }, body: { purpose: 'signup' } })
 
-	h.environment.CHALLENGE_LIMITER = { idFromName: () => { throw new Error('namespace unavailable') } } as unknown as Env['CHALLENGE_LIMITER']
+	h.environment.RATE_LIMITER = { idFromName: () => { throw new Error('namespace unavailable') } } as unknown as Env['RATE_LIMITER']
 	assert.equal((await issue('/auth/challenge')).status, 200)
-	h.environment.CHALLENGE_LIMITER = { idFromName: (name: string) => name,
-		get: () => ({ take: async () => { throw new Error('Durable Object reset') } }) } as unknown as Env['CHALLENGE_LIMITER']
+	h.environment.RATE_LIMITER = { idFromName: (name: string) => name,
+		get: () => ({ take: async () => { throw new Error('Durable Object reset') } }) } as unknown as Env['RATE_LIMITER']
 	assert.equal((await issue('/v1/ios/auth/challenge')).status, 200)
 
 	let stalled = false
-	h.environment.CHALLENGE_LIMITER = { idFromName: (name: string) => name,
-		get: () => ({ take: () => { stalled = true; return new Promise(() => {}) } }) } as unknown as Env['CHALLENGE_LIMITER']
+	h.environment.RATE_LIMITER = { idFromName: (name: string) => name,
+		get: () => ({ take: () => { stalled = true; return new Promise(() => {}) } }) } as unknown as Env['RATE_LIMITER']
 	t.mock.timers.enable({ apis: ['setTimeout'] })
 	const pending = issue('/auth/challenge')
 	while (!stalled) await new Promise((resolve) => setImmediate(resolve))
@@ -402,7 +402,7 @@ test('native route allowlist, kill switch and channel isolation reject cookies a
 	assert.equal(payload.aud, 'smol-ios')
 	assert.equal(Number(payload.exp) - Number(payload.iat), 30 * 86400)
 	assert.equal(session.headers.get('Cache-Control'), 'private, no-store')
-	const web = await createAuthToken(user.address, secret)
+	const web = await createAuthToken(user.address, secret, 'tester', { db: h.db })
 	assert.equal((await h.request('/v1/ios/session', { headers: { Cookie: `smol_token=${web}` } })).status, 401)
 	assert.equal((await h.request('/v1/ios/session', { token: web })).status, 401)
 	assert.equal((await h.request('/v1/ios/smols', { token: web })).status, 401)
@@ -452,7 +452,7 @@ test('concurrent native submissions reserve quota once, reconcile published rece
 	const h = setup(t)
 	const user = await h.signup()
 	const other = await h.signup()
-	const web = await createAuthToken(user.address, secret)
+	const web = await createAuthToken(user.address, secret, 'tester', { db: h.db })
 	const submit = (token: string, key?: string, prompt = 'A quiet piano at night') => h.request('/v1/ios/generations', {
 		method: 'POST', token, body: { prompt, playlist: 'New' }, headers: key ? { 'Idempotency-Key': key } : {},
 	})
@@ -657,7 +657,7 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	t.mock.method(globalThis, 'fetch', async () => Response.json({ success: false }, { status: 401 }))
 	const owner = await h.signup()
 	const other = await h.signup()
-	const web = await createAuthToken(owner.address, secret)
+	const web = await createAuthToken(owner.address, secret, 'tester', { db: h.db })
 	const send = (path: string, method: string, body?: unknown, token = owner.token) => h.request(`/v1/ios${path}`, { method, token, body })
 	const created = await h.request('/v1/ios/generations', {
 		method: 'POST', token: owner.token, headers: { 'Idempotency-Key': 'pending-to-delete' }, body: { prompt: 'Soon' },
@@ -897,7 +897,7 @@ test('native likes and SMOL setters are idempotent and preserve visibility, owne
 	assert.deepEqual(await (await send('/likes', 'GET')).json(), ['song'])
 	for (const response of await Promise.all([like('DELETE'), like('DELETE')])) assert.equal(response.status, 204)
 	assert.deepEqual(await (await send('/likes', 'GET', undefined, other.token)).json(), ['song'])
-	const legacy = await createAuthToken(other.address, secret)
+	const legacy = await createAuthToken(other.address, secret, 'tester', { db: h.db })
 	assert.equal((await h.request('/likes/song', { method: 'PUT', token: legacy })).status, 204)
 	assert.deepEqual(await (await send('/likes', 'GET', undefined, other.token)).json(), [])
 

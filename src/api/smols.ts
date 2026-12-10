@@ -43,6 +43,7 @@ const smols = new Hono<HonoEnv>()
 // Keep these in sync with smol-fe generation controls and provider payload limits.
 const MAX_LYRICAL_PROMPT_LENGTH = 2280
 const MAX_INSTRUMENTAL_PROMPT_LENGTH = 380
+export const MAX_PLAYLIST_LENGTH = 64
 
 interface SmolListItem {
 	Id: string
@@ -657,9 +658,17 @@ async function createSmolGeneration(
 		throw new HTTPException(400, { message: `Prompt must be ${maxPromptLength} characters or less` })
 	}
 
+	if (body.playlist !== undefined && body.playlist !== null && typeof body.playlist !== 'string') {
+		throw new HTTPException(400, { message: 'Playlist name must be a string' })
+	}
+
 	const normalizedPlaylist = typeof body.playlist === 'string' && body.playlist.trim()
 		? body.playlist.trim()
 		: undefined
+
+	if (normalizedPlaylist && normalizedPlaylist.length > MAX_PLAYLIST_LENGTH) {
+		throw new HTTPException(400, { message: `Playlist name must be ${MAX_PLAYLIST_LENGTH} characters or less` })
+	}
 
 	const db = env.SMOL_D1
 	await assertActiveAccount(db, ownerAddress)
@@ -906,9 +915,8 @@ smols.post('/admin/generate', privateNoStore, requireAdmin, async (c) => {
 	return await createSmolGeneration(c, userRow.Address, body)
 })
 
-// Retry smol creation (caller-independent for empty-body retries; protects published smols and
-// carries attempt state across the retry chain). A provider override can buy a paid call on the
-// creator's quota, so it requires the owner's session.
+// Retry smol creation (owner-only; protects published smols and carries attempt state across the
+// retry chain). Always requires the owner's session because a failed retry can consume their quota.
 export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 	const { env, req } = c
 	const id = req.param('id')
@@ -933,8 +941,8 @@ export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 	}
 
 	const callerSub = c.get('jwtPayload')?.sub
-	if (overrideProvider && !callerSub) {
-		throw new HTTPException(401, { message: 'Authentication required to retry with a different provider' })
+	if (!callerSub) {
+		throw new HTTPException(401, { message: 'Authentication required to retry a generation' })
 	}
 
 	// Protect EVERY existing published smol unconditionally (regardless of override_provider).
@@ -947,7 +955,7 @@ export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 	}
 
 	if (publishedRow) {
-		if (c.get('native') && callerSub !== publishedRow.Address) {
+		if (callerSub !== publishedRow.Address) {
 			throw new HTTPException(404, { message: 'Smol not found' })
 		}
 		if (overrideProvider) {
@@ -968,15 +976,11 @@ export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
 
-	if (c.get('native') && callerSub !== initialLoad.steps.payload.address) {
+	if (callerSub !== initialLoad.steps.payload.address) {
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
 	await assertActiveAccount(env.SMOL_D1, initialLoad.steps.payload.address)
 	if (await isModerated(env.SMOL_D1, id)) throw new HTTPException(404, { message: 'Smol not found' })
-
-	if (overrideProvider && callerSub !== initialLoad.steps.payload.address) {
-		throw new HTTPException(403, { message: 'Only the creator can retry with a different provider' })
-	}
 
 	// Verify the source workflow itself is terminal (or missing/expired) BEFORE claiming a successor.
 	// Active source work returns the existing ID immediately so a retry can never fork a running job
@@ -1672,7 +1676,7 @@ export async function retrySmol(c: Context<HonoEnv, '/retry/:id'>) {
 
 	return acceptedRetry()
 }
-smols.post('/retry/:id', optionalAuth, retrySmol)
+smols.post('/retry/:id', privateNoStore, parseAuth, retrySmol)
 
 function isMintedSmolRecord(record: { Mint_Token?: string | null; Mint_Amm?: string | null }): boolean {
 	return Boolean(record.Mint_Token?.trim() || record.Mint_Amm?.trim())

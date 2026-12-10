@@ -189,7 +189,7 @@ test('GET /:id reads moderation, row, block and like in one batch and keeps prof
 	h.smol(liked)
 	h.db.prepare(`INSERT INTO Users (Username, "Address") VALUES ('creator', ?)`).run(CREATOR)
 	h.db.prepare(`INSERT INTO Likes (Id, "Address", Liked_At) VALUES (?, ?, CURRENT_TIMESTAMP)`).run(liked, OWNER)
-	const web = await createAuthToken(OWNER, SECRET)
+	const web = await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })
 
 	const ok = await h.request(`/${liked}?no_view=1`, { token: web })
 	assert.equal(ok.status, 200)
@@ -218,7 +218,7 @@ test('PUT /likes/:id toggles atomically and only likes visible songs', async () 
 	const h = harness()
 	const song = id('c1')
 	h.smol(song)
-	const web = await createAuthToken(OWNER, SECRET)
+	const web = await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })
 	const likes = () => (h.db.prepare(`SELECT count(*) AS n FROM Likes WHERE Id = ? AND "Address" = ?`).get(song, OWNER) as { n: number }).n
 	const put = (smolId: string, token = web) => h.request(`/likes/${smolId}`, { method: 'PUT', token })
 

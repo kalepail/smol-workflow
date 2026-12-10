@@ -6,6 +6,8 @@ import { catalogFilter, catalogViewer } from '../utils/moderation'
 import { privateNoStore } from '../utils/http'
 
 const likes = new Hono<HonoEnv>()
+/** Generous cap on the unpaginated ID list (live D1 max: 103 likes/user). */
+export const MAX_LIKES_LIST = 5000
 
 // Get user's likes (never shared-cached)
 export async function getLikes(c: Context<HonoEnv, '/'>) {
@@ -16,8 +18,9 @@ export async function getLikes(c: Context<HonoEnv, '/'>) {
 		INNER JOIN Smols s ON s.Id = l.Id
 		WHERE l."Address" = ? AND ${filter.sql}
 		ORDER BY l.Liked_At DESC, l.rowid DESC
+		LIMIT ?
 	`)
-		.bind(c.get('jwtPayload')!.sub, ...filter.bindings)
+		.bind(c.get('jwtPayload')!.sub, ...filter.bindings, MAX_LIKES_LIST)
 		.all<{ Id: string }>()
 
 	return c.json(results.map((like) => like.Id))

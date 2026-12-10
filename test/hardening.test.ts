@@ -759,7 +759,7 @@ test('Item 5 (F5): failure and GET /:id detail responses never leak env vars, st
 			}),
 		}
 
-		const token = await createAuthToken(owner, SECRET)
+		const token = await createAuthToken(owner, SECRET, 'tester', { db })
 		const ownerRes = await request(`/${inProgressId}`, {
 			headers: { Authorization: `Bearer ${token}` },
 		})
@@ -797,7 +797,7 @@ test('GET /session returns verified identity, stays private no-store, and clears
 		assert.deepEqual(await stale.json(), { authenticated: false, contractId: null, keyId: null, username: null })
 
 		const owner = derivePasskeyKitContractId(Buffer.from('session-user-cred'))
-		const token = await createAuthToken(owner, SECRET, 'stale-jwt-name')
+		const token = await createAuthToken(owner, SECRET, 'stale-jwt-name', { db })
 
 		// Legacy active account with no Users row returns username: null (never 'Smol' or stale JWT usr).
 		const missingRow = await request('/session', { headers: { Cookie: `smol_token=${token}` } })

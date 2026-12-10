@@ -7,7 +7,7 @@ import { derivePasskeyKitContractId } from '../src/passkey'
 import { parseUsername, displayUsername } from '../src/utils/username'
 import {
 	createAuthToken, createMockDoNamespace, createMockExecutionContext,
-	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, openChallengeLimiter,
+	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, openRateLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -66,7 +66,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: durable.namespace,
 		NATIVE_API_ENABLED: 'true',
-		CHALLENGE_LIMITER: openChallengeLimiter,
+		RATE_LIMITER: openRateLimiter,
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		ADMIN_SECRET,
@@ -246,8 +246,8 @@ test('PATCH /account/username backfills missing legacy Users row, updates GET /s
 	const h = setup(t)
 	const legacyAddr = derivePasskeyKitContractId(Buffer.from('legacy-no-row-cred'))
 	const otherAddr = derivePasskeyKitContractId(Buffer.from('other-user-cred'))
-	const token = await createAuthToken(legacyAddr, SECRET, 'Smol')
-	const otherToken = await createAuthToken(otherAddr, SECRET, 'Initial')
+	const token = await createAuthToken(legacyAddr, SECRET, 'Smol', { db: h.db })
+	const otherToken = await createAuthToken(otherAddr, SECRET, 'Initial', { db: h.db })
 
 	// Before backfill: GET /session returns username: null (not 'Smol')
 	const beforeSess = await h.request('/session', { cookie: `smol_token=${token}` })
@@ -300,7 +300,7 @@ test('auth channel isolation, origin checks, validation errors, and deletion/log
 	const h = setup(t)
 	const nativeUser = await h.nativeSignup(passkey(), 'RaceUser')
 	const webAddr = derivePasskeyKitContractId(Buffer.from('web-race-cred'))
-	const webToken = await createAuthToken(webAddr, SECRET, 'WebUser')
+	const webToken = await createAuthToken(webAddr, SECRET, 'WebUser', { db: h.db })
 	h.db.prepare('INSERT INTO Users ("Address", Username) VALUES (?, ?)').run(webAddr, 'WebUser')
 
 	// Missing auth
@@ -482,14 +482,14 @@ test('rename conditionally bumps MixtapeState.Epoch, purges expected cache tags,
 		[['s1', 'GuestOld'], ['s2', null], ['s3', 'Deleted account']],
 	)
 
-	const curatorToken = await createAuthToken(curator, SECRET, 'CuratorOne')
+	const curatorToken = await createAuthToken(curator, SECRET, 'CuratorOne', { db: h.db })
 	const draft = await h.request('/mixtapes/draft', { token: curatorToken })
 	assert.equal(draft.status, 200)
 	const draftBody = await draft.json() as { Smols: Array<{ Id: string; Username: string | null }> }
 	assert.deepEqual(draftBody.Smols.map((s) => [s.Id, s.Username]), [['s1', 'GuestOld'], ['s2', null]])
 
 	// Guest artist (in someone else's mixtape + public song + playlist) renames -> epoch bumps + purges tags
-	const guestToken = await createAuthToken(guestArtist, SECRET, 'GuestOld')
+	const guestToken = await createAuthToken(guestArtist, SECRET, 'GuestOld', { db: h.db })
 	const epochBefore = h.epoch()
 	purgedTagBatches.length = 0
 	const renameGuest = await h.request('/account/username', {
@@ -537,7 +537,7 @@ test('GET /mixtapes chunks Username lookups cleanly beyond 90 distinct owners', 
 test('D1 outage on GET /session returns private 503 without clearing cookie, and deleted missing-row creators show Deleted account on artist, playlist, and detail', async (t) => {
 	const h = setup(t)
 	const addr = derivePasskeyKitContractId(Buffer.from('session-d1-outage-cred'))
-	const token = await createAuthToken(addr, SECRET, 'UserBeforeOutage')
+	const token = await createAuthToken(addr, SECRET, 'UserBeforeOutage', { db: h.db })
 
 	h.hooks.onStatement = () => { throw new Error('D1 temporarily unavailable') }
 	const outage = await h.request('/session', { cookie: `smol_token=${token}` })

@@ -55,7 +55,7 @@ function harness() {
 	async function send(path: string, body?: unknown, sub?: string, headers: HeadersInit = {}) {
 		const ctx = createMockExecutionContext()
 		const requestHeaders = new Headers(headers)
-		if (sub) requestHeaders.set('Authorization', `Bearer ${await createAuthToken(sub, SECRET)}`)
+		if (sub) requestHeaders.set('Authorization', `Bearer ${await createAuthToken(sub, SECRET, 'tester', { db })}`)
 		if (body) requestHeaders.set('Content-Type', 'application/json')
 		const response = await app.fetch(new Request(`https://api.smol.xyz${path}`, {
 			method: body ? 'POST' : 'GET',
@@ -243,7 +243,7 @@ test('chain snapshot checks live mixtape visibility, hides private members and r
 	assert.equal((await send('/chain/snapshot', { target }, OTHER)).status, 404)
 	assert.equal((await send('/chain/snapshot', { target: { ...target, revision: '2' } }, WALLET)).status, 409)
 	assert.equal(requests.length, 0)
-	const cookie = `smol_token=${await createAuthToken(WALLET, SECRET)}`
+	const cookie = `smol_token=${await createAuthToken(WALLET, SECRET, 'tester', { db })}`
 	response = await send('/chain/snapshot', { target, includeWallet: true }, undefined, { Cookie: cookie })
 	assert.equal(response.status, 200)
 	const payload = await response.text()
@@ -315,7 +315,7 @@ test('mint status routes before /:id, scopes batches to the submitter and polls 
 	assert.deepEqual(batches, [{ workflowId: 'our-batch', phase: 'submitted', txHash: 'a'.repeat(64), ids: [TRACK, SECOND] }])
 	assert.deepEqual(tracks, [{ id: TRACK, sac: PAIR.sac, pool: PAIR.pool }, { id: SECOND, sac: null, pool: null }])
 	assert.deepEqual(lookedUp, ['our-batch'])
-	assert.equal(stats.statements.filter((sql) => !sql.includes('FROM AccountStatus')).length, 1)
+	assert.equal(stats.statements.filter((sql) => !sql.includes('FROM WebSessions')).length, 1)
 	assert.equal(db.prepare('SELECT SUM(Views) AS views FROM Smols').get()?.views, 26)
 
 	const unauth = await send('/mint/status', { ids: [TRACK] })

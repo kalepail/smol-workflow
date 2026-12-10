@@ -13,6 +13,7 @@ import {
 	createWorkflowStep,
 	FAKE_PNG_B64,
 	installCloudflareStubs,
+	mockActiveWebSession,
 	type CloudflareStubHandle,
 	mockD1Batch,
 } from './helpers/harness'
@@ -102,6 +103,7 @@ function buildQuotaFlowHarness(options: {
 						sql,
 						run,
 						first: async () => {
+							if (sql.includes('FROM WebSessions')) return mockActiveWebSession()
 							d1TotalCalls += 1
 							if (sql.includes('FROM PlayReceipts')) return playReceipts.has(String(args[0])) ? { found: 1 } : null
 							if (/FROM\s+Smols\s+WHERE\s+Id\s*=\s*\?1/i.test(sql)) {
@@ -257,7 +259,12 @@ function mp3Response(bytes: Uint8Array): Response {
 
 test('User quota overrides merge with defaults for the matching address', () => {
 	const { getGlobalQuotaLimits, getUserQuotaLimits } = quotaUtilsModule
-	assert.deepEqual(getUserQuotaLimits({} as Env, USER_A), { classic: 10, elevenlabs: 5 })
+	assert.deepEqual(getUserQuotaLimits({} as Env, USER_A), { classic: 10, elevenlabs: 5, burstPerMinute: 5 })
+	assert.deepEqual(getUserQuotaLimits({ BURST_LIMIT_PER_MINUTE: '   ' } as Env, USER_A), { classic: 10, elevenlabs: 5, burstPerMinute: 5 })
+	assert.deepEqual(getUserQuotaLimits({ BURST_LIMIT_PER_MINUTE: 'invalid' } as Env, USER_A), { classic: 10, elevenlabs: 5, burstPerMinute: 5 })
+	assert.deepEqual(getUserQuotaLimits({ BURST_LIMIT_PER_MINUTE: 'off' } as Env, USER_A), { classic: 10, elevenlabs: 5 })
+	assert.deepEqual(getUserQuotaLimits({ BURST_LIMIT_PER_MINUTE: 'DISABLED' } as Env, USER_A), { classic: 10, elevenlabs: 5 })
+	assert.deepEqual(getUserQuotaLimits({ BURST_LIMIT_PER_MINUTE: '0' } as Env, USER_A), { classic: 10, elevenlabs: 5 })
 	assert.deepEqual(getGlobalQuotaLimits({} as Env), { classic: 100, elevenlabs: 50 })
 
 	const env = {
@@ -556,6 +563,11 @@ test('POST /retry/:id: reuse of a pending or complete paid attempt never double-
 			body: JSON.stringify({ override_provider: 'elevenlabs' }),
 		})
 
+		const authRetry = (id: string) => harness.send(`/retry/${id}`, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${tokenA}` },
+		})
+
 		// Pending AISG attempt already holds the user's only Classic slot: the retry reuses it.
 		const pendingSmolId = 'c'.repeat(64)
 		assert.ok((await quotaStub.reserve(pendingSmolId, 'aisonggenerator', { classic: 1, elevenlabs: 1 })).ok)
@@ -568,7 +580,7 @@ test('POST /retry/:id: reuse of a pending or complete paid attempt never double-
 			quota_reservation_id: pendingSmolId,
 			provider_attempt: { provider: 'aisonggenerator', status: 'submitted', task_id: 't-pend', song_ids: ['pend-1', 'pend-2'], updated_at: new Date().toISOString() },
 		})
-		const retryPending = await harness.send(`/retry/${pendingSmolId}`, { method: 'POST' })
+		const retryPending = await authRetry(pendingSmolId)
 		assert.equal(retryPending.status, 200, 'Retry reusing pending AISG attempt must NOT double-charge quota')
 		const wf = new workflowModule.Workflow({} as ExecutionContext, harness.env)
 		await runWf(wf, harness.createdWorkflows.at(-1)!.params, await retryPending.text())
@@ -578,7 +590,7 @@ test('POST /retry/:id: reuse of a pending or complete paid attempt never double-
 		// Already-complete songs (failed during publish) are reused at 0 remaining Classic.
 		const completeId = 'e'.repeat(64)
 		seed(completeId, { song_ids: ['pend-1', 'pend-2'], songs: pendingSongs })
-		assert.equal((await harness.send(`/retry/${completeId}`, { method: 'POST' })).status, 200)
+		assert.equal((await authRetry(completeId)).status, 200)
 		assert.equal((await quotaOf(harness, tokenA)).classic.used, 1)
 
 		// A failed attempt needs a fresh paid call: Classic 1/1 -> 429; the ElevenLabs override is admitted once.
@@ -587,7 +599,7 @@ test('POST /retry/:id: reuse of a pending or complete paid attempt never double-
 			provider_attempt: { provider: 'aisonggenerator', status: 'failed', error_code: 'content_policy', updated_at: new Date().toISOString() },
 			songs: [{ music_id: failedSmolId, status: -1, audio: '', service: 'aisonggenerator' }],
 		})
-		const classic429 = await harness.send(`/retry/${failedSmolId}`, { method: 'POST' })
+		const classic429 = await authRetry(failedSmolId)
 		assert.equal(classic429.status, 429)
 		assert.deepEqual(await classic429.json().then((j) => [(j as Record<string, unknown>).code, (j as Record<string, unknown>).provider]), ['quota_exceeded', 'aisonggenerator'])
 
@@ -669,7 +681,7 @@ test('POST / and POST /retry never refund once WORKFLOW.create may have succeede
 		harness.doNs.getStorage(failedId).set('provider_attempt', { provider: 'elevenlabs', status: 'failed', error_code: 'invalid_request', updated_at: new Date().toISOString() })
 		statusThrowsCreate(harness)
 
-		const retryRes = await harness.send(`/retry/${failedId}`, { method: 'POST' })
+		const retryRes = await harness.send(`/retry/${failedId}`, { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } })
 		assert.equal(retryRes.status, 200)
 		const succId = await retryRes.text()
 		const quotaStub = userQuotaStub(harness)
@@ -697,7 +709,7 @@ test('POST / and POST /retry never refund once WORKFLOW.create may have succeede
 			}
 			return stub
 		}
-		assert.equal((await harness.send(`/retry/${failedId2}`, { method: 'POST' })).status, 503)
+		assert.equal((await harness.send(`/retry/${failedId2}`, { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } })).status, 503)
 		assert.equal((await quotaStub.getReservation(preclaimedSuccId))?.status, 'reserved')
 	}
 })
@@ -724,14 +736,14 @@ test('Retry admission: an R2 lookup error is a retryable 503 (not a miss); reuse
 		if (failHead) throw new Error('R2 transient timeout')
 		return origHead(key)
 	}
-	assert.equal((await harness.send(`/retry/${prevFallbackId}`, { method: 'POST' })).status, 503)
+	assert.equal((await harness.send(`/retry/${prevFallbackId}`, { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } })).status, 503)
 	assert.equal((await quotaOf(harness, tokenA)).elevenlabs.used, 0, 'R2 lookup error must NOT reserve a fresh ElevenLabs slot')
 
 	// The artifact exists at admission (reuse-only, no new quota) and then disappears before execution.
 	failHead = false
 	const r2Key = `el-${prevFallbackId}.mp3`
 	await harness.r2.bucket.put(r2Key, makeAudioBytes(5, 4096), { httpMetadata: { contentType: 'audio/mpeg' } })
-	const reuseRes = await harness.send(`/retry/${prevFallbackId}`, { method: 'POST' })
+	const reuseRes = await harness.send(`/retry/${prevFallbackId}`, { method: 'POST', headers: { Authorization: `Bearer ${tokenA}` } })
 	assert.equal(reuseRes.status, 200)
 	const reuseSuccessorId = await reuseRes.text()
 	assert.equal(harness.createdWorkflows.at(-1)?.params.quota_reuse_only, true)

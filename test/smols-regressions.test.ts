@@ -14,7 +14,7 @@ import {
 	createSqliteD1,
 	createWorkflowStep,
 	installCloudflareStubs,
-	openChallengeLimiter,
+	openRateLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -89,7 +89,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: wrappedDo,
 		NATIVE_API_ENABLED: 'true',
-		CHALLENGE_LIMITER: openChallengeLimiter,
+		RATE_LIMITER: openRateLimiter,
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },
@@ -163,7 +163,7 @@ function setup(t: TestContext) {
 test('P0-1: non-existent 64-hex IDs return 404 on web and iOS routes (unauth never touches DO/Workflow; auth handles missing workflow status)', async (t) => {
 	const h = setup(t)
 	const missingId = 'a'.repeat(64)
-	const webToken = await createAuthToken(OWNER, SECRET)
+	const webToken = await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })
 	const nativeUser = await h.signupNative()
 
 	// 1. Unauthenticated GET /:id and GET /v1/ios/smols/:id -> 404 without touching DO or Workflow
@@ -206,7 +206,7 @@ test('P0-2: hiding a song with an open MintBatchStatus row (or racing mint) retu
 	const h = setup(t)
 	const nativeUser = await h.signupNative()
 	const owner = nativeUser.user.address
-	const webToken = await createAuthToken(owner, SECRET)
+	const webToken = await createAuthToken(owner, SECRET, 'tester', { db: h.db })
 
 	const submittedId = '1'.repeat(64)
 	const queuedId = '2'.repeat(64)
@@ -299,7 +299,7 @@ test('P0-2: hiding a song with an open MintBatchStatus row (or racing mint) retu
 test('P1-3: authenticated GET /:id and GET /v1/ios/smols/:id return private, no-store while anonymous stays publicly cacheable', async (t) => {
 	const h = setup(t)
 	const nativeUser = await h.signupNative()
-	const webToken = await createAuthToken(OWNER, SECRET)
+	const webToken = await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })
 	const songId = '5'.repeat(64)
 	h.db.prepare('INSERT INTO Smols (Id, Title, Address, Song_1, Public) VALUES (?, ?, ?, ?, 1)')
 		.run(songId, 'Fresh State', OWNER, `${songId}-s1`)
@@ -330,7 +330,7 @@ test('P1-3: authenticated GET /:id and GET /v1/ios/smols/:id return private, no-
 
 test('P1-5: swapSmol bumps MixtapeState.Epoch and invalidates cached GET /mixtapes/:id immediately', async (t) => {
 	const h = setup(t)
-	const webToken = await createAuthToken(OWNER, SECRET)
+	const webToken = await createAuthToken(OWNER, SECRET, 'tester', { db: h.db })
 	const edge = createMockEdgeCache()
 	const oldCaches = globalThis.caches
 	Reflect.set(globalThis, 'caches', { default: edge.cache, open: async () => edge.cache })

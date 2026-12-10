@@ -11,6 +11,7 @@ import {
 	createMockUserQuotaNamespace,
 	createWorkflowStep,
 	installCloudflareStubs,
+	mockActiveWebSession,
 	type CloudflareStubHandle,
 	mockD1Batch,
 	type MockD1Statement,
@@ -136,6 +137,7 @@ function createMintEnv(initialRows: Record<string, { Address: string; Mint_Token
 						sql,
 						run,
 						first: async () => {
+							if (sql.includes('FROM WebSessions')) return mockActiveWebSession()
 							if (sql.includes('INSERT INTO MintBatchStatus')) {
 								const [id, owner] = args.map(String)
 								if (workflowOwners.has(id) && workflowOwners.get(id) !== owner) return null

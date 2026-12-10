@@ -107,7 +107,7 @@ function harness(options: { enabled?: string | null } = {}) {
 	async function send(path: string, body?: unknown, sub?: string, init: { raw?: string; headers?: Record<string, string> } = {}) {
 		const ctx = createMockExecutionContext()
 		const headers = new Headers(init.headers)
-		if (sub) headers.set('Authorization', `Bearer ${await createAuthToken(sub, SECRET)}`)
+		if (sub) headers.set('Authorization', `Bearer ${await createAuthToken(sub, SECRET, 'tester', { db })}`)
 		headers.set('Content-Type', 'application/json')
 		const response = await app.fetch(new Request(`https://api.smol.xyz${path}`, {
 			method: 'POST',
@@ -1121,7 +1121,9 @@ test('admission: a mixed batch (posted ids include already-minted public songs; 
 	const unposted = await h.send('/mint', { xdr: mainnetBatch2.xdr, ids: [a, extra.id] }, FE_MINTER)
 	assert.equal(unposted.status, 400)
 	assert.deepEqual(await json(unposted), { error: 'mint_tx_rejected', code: 'ids_mismatch' })
-	assert.deepEqual(h.stats.statements.slice(before), ["SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active'"])
+	const authOnly = h.stats.statements.slice(before)
+	assert.equal(authOnly.length, 1)
+	assert.match(authOnly[0], /FROM WebSessions ws/)
 
 	const mixed = await h.send('/mint', { xdr: mainnetBatch2.xdr, ids: [b, extra.id, a] }, FE_MINTER)
 	assert.equal(mixed.status, 202)

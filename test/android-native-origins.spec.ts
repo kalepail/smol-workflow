@@ -5,7 +5,7 @@ import { afterEach, expect, onTestFinished, test, vi } from 'vitest'
 import { app } from '../src/index'
 import { parseAndroidOrigins } from '../src/utils/android-origins'
 import { contractDataKey, storageKey, type LedgerPage } from '../src/utils/chain'
-import { createMockExecutionContext, createSqliteD1, openChallengeLimiter } from './helpers/harness'
+import { createMockExecutionContext, createSqliteD1, openRateLimiter } from './helpers/harness'
 import { createPasskeyFixture } from './helpers/passkeys'
 
 vi.mock('cloudflare:workers', () => ({ env: {}, DurableObject: class {}, WorkflowEntrypoint: class {} }))
@@ -38,7 +38,7 @@ function setup(hashes = configuredHashes) {
 	const { d1 } = createSqliteD1(db)
 	const entries: LedgerPage['entries'] = []
 	const env = {
-		SMOL_D1: d1, ANDROID_APK_KEY_HASHES: hashes, CHALLENGE_LIMITER: openChallengeLimiter,
+		SMOL_D1: d1, ANDROID_APK_KEY_HASHES: hashes, RATE_LIMITER: openRateLimiter,
 		SECRET: 'web-fixture-key', NATIVE_JWT_SECRET: 'native-fixture-key',
 		KALE_WORKER: { readEntries: async ({ keys }: { keys: string[] }) => ({
 			latestLedger: 1000, archiveAware: true, entries: entries.filter((entry) => keys.includes(entry.key)),

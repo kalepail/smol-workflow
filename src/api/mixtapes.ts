@@ -3,6 +3,7 @@ import { Hono, type Context, type Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv, SmolKVData } from '../types'
 import { parseAuth } from '../middleware/auth'
+import { limitMixtapeWrite } from '../utils/rate-limit'
 import { purgeMixtapeCache } from '../utils/cache'
 import { PRIVATE_HEADERS, privateNoStore, readJsonBody } from '../utils/http'
 import { stripOriginSpecificHeaders } from '../utils/public-cache'
@@ -26,6 +27,10 @@ const MAX_MIXTAPE_TITLE_LENGTH = 120
 const MAX_MIXTAPE_DESC_LENGTH = 1000
 const MAX_MIXTAPE_SMOLS = 100
 const MAX_PUBLIC_LIST = 100
+/** Upper bound on non-deleted candidates scanned before filtering to MAX_PUBLIC_LIST (live D1 total: 19). */
+export const MAX_PUBLIC_LIST_CANDIDATES = 500
+/** Upper bound on non-deleted mixtapes loaded per owner (live D1 max: 6/user). */
+export const MAX_OWNER_MIXTAPES_LIST = 200
 const IDEMPOTENT_RETRY_WINDOW = '-15 minutes'
 const MAX_COHORT_ATTEMPTS = 3
 const DRAFT_ID = '__draft__'
@@ -366,7 +371,8 @@ async function loadOwnerRows(env: Env, address: string): Promise<MixtapeRow[]> {
 		${MIXTAPE_SELECT}
 		WHERE "Address" = ?1 AND Deleted_At IS NULL AND Visibility != 'deleted'
 		ORDER BY Created_At DESC, Id DESC
-	`).bind(address).all<MixtapeRow>()
+		LIMIT ?2
+	`).bind(address, MAX_OWNER_MIXTAPES_LIST).all<MixtapeRow>()
 	return results
 }
 
@@ -879,7 +885,8 @@ export async function getMixtapes(c: Context<HonoEnv, '/'>) {
 		${MIXTAPE_SELECT}
 		WHERE Deleted_At IS NULL AND Visibility != 'deleted' AND ${filter.sql}
 		ORDER BY Created_At DESC, Id DESC
-	`).bind(...filter.bindings).all<MixtapeRow>()
+		LIMIT ?
+	`).bind(...filter.bindings, MAX_PUBLIC_LIST_CANDIDATES).all<MixtapeRow>()
 
 	const publicSmols = await loadPublicSmolRows(env, results.flatMap((row) => parseStoredSmolIds(row.Smols)), false, viewer)
 	const { decisions } = await deriveDecisions(results, publicSmols)
@@ -1428,7 +1435,7 @@ export async function createMixtape(c: Context<HonoEnv, '/'>) {
 	}
 	return createConflict(c, conflictId)
 }
-mixtapes.post('/', parseAuth, createMixtape)
+mixtapes.post('/', parseAuth, limitMixtapeWrite, createMixtape)
 
 /** Terminal live target of a merged mixtape. Cycle-safe, no hop limit (writes flatten aliases). */
 async function resolveMergeTarget(env: Env, row: MixtapeRow): Promise<MixtapeRow | null> {
@@ -1605,8 +1612,8 @@ async function updateMixtape(c: Context<HonoEnv>, mode: 'put' | 'patch') {
 
 export const putMixtape = (c: Context<HonoEnv, '/:id'>) => updateMixtape(c, 'put')
 export const patchMixtape = (c: Context<HonoEnv, '/:id'>) => updateMixtape(c, 'patch')
-mixtapes.put('/:id', parseAuth, putMixtape)
-mixtapes.patch('/:id', parseAuth, patchMixtape)
+mixtapes.put('/:id', parseAuth, limitMixtapeWrite, putMixtape)
+mixtapes.patch('/:id', parseAuth, limitMixtapeWrite, patchMixtape)
 
 // Soft delete (undoable). Only the playlist record changes; songs and tokens are untouched.
 export async function deleteMixtape(c: Context<HonoEnv, '/:id'>) {

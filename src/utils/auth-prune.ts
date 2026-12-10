@@ -10,5 +10,6 @@ export async function pruneAuthRecords(db: D1Database, now = Date.now()) {
 			SELECT sid FROM NativeSessions WHERE ${staleSession}
 		)`).bind(cutoff),
 		db.prepare(`DELETE FROM NativeSessions WHERE ${staleSession}`).bind(cutoff),
+		db.prepare(`DELETE FROM WebSessions WHERE ${staleSession}`).bind(cutoff),
 	])
 }

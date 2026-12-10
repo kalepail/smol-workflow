@@ -10,6 +10,7 @@ import {
 	createWorkflowStep,
 	FAKE_PNG_B64,
 	installCloudflareStubs,
+	mockActiveWebSession,
 	SuspendSignal,
 	type CloudflareStubHandle,
 	mockD1Batch,
@@ -109,6 +110,9 @@ function buildMockEnv(options: {
 						sql,
 						run,
 						first: async () => {
+							if (sql.includes('FROM WebSessions')) {
+								return mockActiveWebSession()
+							}
 							if (sql.includes('SELECT * FROM Smols WHERE Id = ?1')) {
 								return d1Smols.get(String(args[0])) ?? null
 							}
@@ -142,6 +146,7 @@ function buildMockEnv(options: {
 		ELEVENLABS_FALLBACK_ENABLED: options.fallbackEnabled ?? 'true',
 		DAILY_LIMIT_CLASSIC: '20',
 		DAILY_LIMIT_ELEVENLABS: '10',
+		BURST_LIMIT_PER_MINUTE: 'off',
 		...(options.nsfwProvider ? { NSFW_PROVIDER: options.nsfwProvider } : {}),
 		...(options.coverPromptMode ? { COVER_PROMPT_MODE: options.coverPromptMode } : {}),
 		DURABLE_OBJECT: doNs.namespace,

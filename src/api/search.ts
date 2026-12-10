@@ -2,8 +2,9 @@ import { Hono, type Context } from 'hono'
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
 import { catalogViewer } from '../utils/moderation'
-import { requireAdmin } from '../middleware/auth'
+import { optionalAuth, requireAdmin } from '../middleware/auth'
 import { privateNoStore, readJsonBody } from '../utils/http'
+import { limitSearch } from '../utils/rate-limit'
 import { parsePaginationParams } from '../utils/pagination'
 import {
 	getSearchBackfillCronStatus,
@@ -50,7 +51,7 @@ export async function getSearch(c: Context<HonoEnv, '/'>) {
 	c.header('Cache-Control', 'no-store')
 	return c.json(results)
 }
-search.get('/', getSearch)
+search.get('/', optionalAuth, limitSearch, getSearch)
 
 export async function getSimilar(c: Context<HonoEnv, '/:id/similar'>) {
 	const url = new URL(c.req.url)
@@ -64,7 +65,7 @@ export async function getSimilar(c: Context<HonoEnv, '/:id/similar'>) {
 	c.header('Cache-Control', 'no-store')
 	return c.json(results)
 }
-search.get('/:id/similar', getSimilar)
+search.get('/:id/similar', optionalAuth, limitSearch, getSimilar)
 
 search.post('/admin/reindex/:id', async (c) => {
 	const ok = await queueSearchIndexingById(c.env, c.req.param('id'))

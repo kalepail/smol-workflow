@@ -8,6 +8,7 @@ import {
 	createMockExecutionContext,
 	createSqliteD1,
 	installCloudflareStubs,
+	openRateLimiter,
 	type CloudflareStubHandle,
 } from './helpers/harness'
 import {
@@ -30,6 +31,7 @@ const MIGRATION_0002 = readFileSync(new URL('../migrations/0002_mixtapes_lifecyc
 const MIGRATION_0003 = readFileSync(new URL('../migrations/0003_storage_query_optimization.sql', import.meta.url), 'utf8')
 const MIGRATION_0007 = readFileSync(new URL('../migrations/0007_mixtape_drafts.sql', import.meta.url), 'utf8')
 const MIGRATION_0009 = readFileSync(new URL('../migrations/0009_sql_audit.sql', import.meta.url), 'utf8')
+const MIGRATION_0010 = readFileSync(new URL('../migrations/0010_web_sessions.sql', import.meta.url), 'utf8')
 const SCHEMA_SQL = readFileSync(new URL('../schema.sql', import.meta.url), 'utf8')
 
 const byId = (id: string) => FIXTURE.mixtapes.find((m) => m.Id === id)!
@@ -127,6 +129,7 @@ function buildHarness(options: { ai?: AiHandler; aiEnabled?: string; seed?: numb
 	db.exec('CREATE TABLE Users (Username TEXT NOT NULL, Address TEXT NOT NULL)')
 	db.exec(readFileSync(new URL('../migrations/0005_ios_native.sql', import.meta.url), 'utf8'))
 	db.exec(MIGRATION_0009)
+	db.exec(MIGRATION_0010)
 
 	const { d1, hooks } = createSqliteD1(db)
 	const edge = createMockEdgeCache()
@@ -154,6 +157,7 @@ function buildHarness(options: { ai?: AiHandler; aiEnabled?: string; seed?: numb
 			},
 		},
 		MIXTAPE_DEDUPE_AI_ENABLED: options.aiEnabled ?? 'true',
+		RATE_LIMITER: openRateLimiter,
 	} as unknown as Env
 
 	/** Each request gets its own ExecutionContext; `noFlush` leaves its waitUntil work pending. */
@@ -161,7 +165,7 @@ function buildHarness(options: { ai?: AiHandler; aiEnabled?: string; seed?: numb
 		const ctx = createMockExecutionContext()
 		const headers = new Headers()
 		if (init.origin) headers.set('Origin', init.origin)
-		if (init.as) headers.set('Authorization', `Bearer ${init.as === 'admin' ? TEST_SECRET : await createAuthToken(init.as, TEST_SECRET)}`)
+		if (init.as) headers.set('Authorization', `Bearer ${init.as === 'admin' ? TEST_SECRET : await createAuthToken(init.as, TEST_SECRET, 'tester', { db })}`)
 		if (init.body !== undefined) headers.set('Content-Type', 'application/json')
 		const res = await appModule.app.fetch(
 			new Request(`https://api.smol.xyz${path}`, {

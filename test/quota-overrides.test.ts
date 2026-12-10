@@ -6,6 +6,7 @@ import {
 	createMockExecutionContext,
 	createMockUserQuotaNamespace,
 	installCloudflareStubs,
+	mockActiveWebSession,
 	type CloudflareStubHandle,
 } from './helpers/harness'
 
@@ -38,8 +39,9 @@ function harness(vars: Record<string, string | undefined> = {}) {
 		GLOBAL_DAILY_LIMIT_CLASSIC: '100',
 		GLOBAL_DAILY_LIMIT_ELEVENLABS: '50',
 		USER_QUOTA: quotaNs.namespace,
-		SMOL_D1: { prepare: () => ({ bind: () => ({
-			first: async () => null, run: async () => ({ meta: { changes: 1 } }),
+		SMOL_D1: { prepare: (sql: string) => ({ bind: () => ({
+			first: async () => (sql.includes('FROM WebSessions') ? mockActiveWebSession() : null),
+			run: async () => ({ meta: { changes: 1 } }),
 		}) }) },
 		DURABLE_OBJECT: { newUniqueId: () => ({ toString: () => 'f'.repeat(64) }) },
 		...vars,

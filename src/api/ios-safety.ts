@@ -11,6 +11,7 @@ import { getPlaylistTitlesForSmol, type DeletableSmol } from './smols'
 import { verifyAccountDeletionProof } from './ios-auth'
 import { getAccountDeletion, runAccountDeletionCleanup } from '../utils/account-deletion'
 import { noOpenMintBatch } from '../utils/mint-eligibility'
+import { limitContentReport } from '../utils/rate-limit'
 
 const safety = new Hono<HonoEnv>()
 export const moderationAdmin = new Hono<HonoEnv>()
@@ -29,7 +30,7 @@ function identifier(value: unknown, label: string) {
 	return id
 }
 
-safety.post('/reports', requireNativeAuth, async (c) => {
+safety.post('/reports', requireNativeAuth, limitContentReport, async (c) => {
 	const body = await readJsonBody(c)
 	const targetType = body.targetType === 'song' ? 'smol' : body.targetType
 	if (targetType !== 'smol' && targetType !== 'mixtape' && targetType !== 'user') {
@@ -65,11 +66,15 @@ safety.post('/reports', requireNativeAuth, async (c) => {
 	return c.json({ id: report.id, status: 'open' }, 201)
 })
 
+/** Generous cap on the unpaginated blocked-users list (live D1 max: 0). */
+export const MAX_BLOCKS_LIST = 1000
+
 safety.get('/blocks', requireNativeAuth, async (c) => {
 	const { results } = await c.env.SMOL_D1.prepare(`
 		SELECT blocked_address AS address, created_at AS createdAt FROM BlockedUsers
 		WHERE blocker_address = ? ORDER BY created_at DESC, blocked_address
-	`).bind(nativeSession(c).address).all()
+		LIMIT ?
+	`).bind(nativeSession(c).address, MAX_BLOCKS_LIST).all()
 	return c.json({ blocks: results })
 })
 
@@ -213,6 +218,8 @@ safety.delete('/account', requireNativeAuth, async (c) => {
 			) AS data
 			WHERE EXISTS (SELECT 1 FROM Smols WHERE Address = ?1) OR EXISTS (SELECT 1 FROM Mixtapes WHERE Address = ?1)`),
 		db.prepare(`UPDATE NativeSessions SET revoked_at = ?4 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
+			.bind(address, receiptId, attemptId, now),
+		db.prepare(`UPDATE WebSessions SET revoked_at = ?4 WHERE address = ?1 AND revoked_at IS NULL AND ${admitted}`)
 			.bind(address, receiptId, attemptId, now),
 		guarded(`DELETE FROM Likes WHERE (Address = ?1 OR Id IN (${unminted}))`),
 		guarded(`DELETE FROM Playlists WHERE Id IN (${unminted})`),

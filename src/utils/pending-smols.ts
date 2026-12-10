@@ -12,6 +12,9 @@ export function insertPendingSmol(db: D1Database, id: string, address: string, p
 	`).bind(id, address, provider, now)
 }
 
+/** Generous bound on pending/recent-failed generations returned per user (live D1 max: 0). */
+export const MAX_PENDING_SMOLS_LIST = 200
+
 export async function getPendingSmols(c: Context<HonoEnv>) {
 	const address = c.get('jwtPayload')?.sub
 	if (!address) throw new HTTPException(401, { message: 'User authentication required' })
@@ -21,7 +24,8 @@ export async function getPendingSmols(c: Context<HonoEnv>) {
 			AND (status <> 'failed' OR updated_at >= ?)
 			AND NOT EXISTS (SELECT 1 FROM GenerationReceipts WHERE smol_id = PendingSmols.id AND status = 'admitting')
 		ORDER BY created_at DESC, id DESC
-	`).bind(address, new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString()).all()
+		LIMIT ?
+	`).bind(address, new Date(Date.now() - 7 * 24 * 60 * 60_000).toISOString(), MAX_PENDING_SMOLS_LIST).all()
 	return c.json({ pending: results.map((row) => ({ ...row, has_image: row.has_image === 1 })) })
 }
 

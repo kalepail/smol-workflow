@@ -753,19 +753,46 @@ export function createMockUserQuotaNamespace<T extends object>(
 	}
 }
 
-/** A challenge limiter that admits everything, for suites that do not test issuance limits. */
-export const openChallengeLimiter = {
+/** A rate limiter that admits everything, for suites that do not test rate limits. */
+export const openRateLimiter = {
 	idFromName: (name: string) => name,
 	get: () => ({ take: async () => ({ allowed: true }) }),
-} as unknown as Env['CHALLENGE_LIMITER']
+} as unknown as Env['RATE_LIMITER']
 
-export async function createAuthToken(sub: string, secret: string, usr = 'tester') {
+export function mockActiveWebSession(keyId = 'test-key-id', ttlSeconds = 30 * 24 * 60 * 60) {
+	return {
+		keyId,
+		expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(),
+		revokedAt: null,
+		accountStatus: 'active',
+	}
+}
+
+export async function createAuthToken(
+	sub: string,
+	secret: string,
+	usr = 'tester',
+	options: { sid?: string; key?: string; ttlSeconds?: number; db?: DatabaseSync } = {},
+) {
+	const sid = options.sid ?? crypto.randomUUID()
+	const key = options.key ?? 'test-key-id'
+	const nowSeconds = Math.floor(Date.now() / 1000)
+	const ttlSeconds = options.ttlSeconds ?? 30 * 24 * 60 * 60
+	const exp = nowSeconds + ttlSeconds
+	if (options.db) {
+		options.db.prepare(`
+			INSERT INTO WebSessions (sid, address, key_id, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?)
+		`).run(sid, sub, key, new Date(nowSeconds * 1000).toISOString(), new Date(exp * 1000).toISOString())
+	}
 	return await sign(
 		{
+			iat: nowSeconds,
+			sid,
 			sub,
-			key: 'test-key-id',
+			key,
 			usr,
-			exp: Math.floor(Date.now() / 1000) + 3600,
+			exp,
 		},
 		secret,
 		'HS256'

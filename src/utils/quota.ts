@@ -16,7 +16,7 @@ export const DEFAULT_DAILY_LIMIT_CLASSIC = 10
 export const DEFAULT_DAILY_LIMIT_ELEVENLABS = 5
 export const DEFAULT_GLOBAL_DAILY_LIMIT_CLASSIC = 100
 export const DEFAULT_GLOBAL_DAILY_LIMIT_ELEVENLABS = 50
-export const DEFAULT_BURST_LIMIT_PER_MINUTE = 0
+export const DEFAULT_BURST_LIMIT_PER_MINUTE = 5
 
 export interface QuotaExceededPayload {
 	error: string
@@ -166,8 +166,8 @@ function getUserQuotaOverride(raw: string | undefined, address: string): Partial
 /** Configured per-user limits (vars), before any per-address override. */
 export function getDefaultUserQuotaLimits(env: Env): QuotaLimits {
 	const burstRaw = env.BURST_LIMIT_PER_MINUTE?.trim().toLowerCase()
-	const burstPerMinute = !burstRaw || burstRaw === 'off' || burstRaw === 'disabled'
-		? DEFAULT_BURST_LIMIT_PER_MINUTE
+	const burstPerMinute = burstRaw === 'off' || burstRaw === 'disabled'
+		? 0
 		: parseNonNegativeInt(burstRaw, DEFAULT_BURST_LIMIT_PER_MINUTE)
 	return {
 		classic: parseNonNegativeInt(env.DAILY_LIMIT_CLASSIC, DEFAULT_DAILY_LIMIT_CLASSIC),

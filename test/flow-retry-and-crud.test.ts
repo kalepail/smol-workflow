@@ -11,6 +11,7 @@ import {
 	createMockUserQuotaNamespace,
 	createWorkflowStep,
 	installCloudflareStubs,
+	mockActiveWebSession,
 	type CloudflareStubHandle,
 } from './helpers/harness'
 import { playlistCacheTag } from '../src/utils/cache-tags'
@@ -140,6 +141,9 @@ function createRetryCrudHarness() {
 					}
 
 					const first = async () => {
+						if (sql.includes('FROM WebSessions')) {
+							return mockActiveWebSession()
+						}
 						if (sql.includes('SELECT 1 FROM Smols WHERE Song_1 = ?1 OR Song_2 = ?1')) {
 							const musicId = String(args[0])
 							for (const row of smolsTable.values()) {
@@ -277,10 +281,14 @@ test('Gate 2a: POST /retry/:id seeds DO immediately (no owner 404), preserves pr
 	})
 	oldStorage.set('requested_provider', 'elevenlabs')
 
-	// Two concurrent callers retry OLD_ID without auth -> both receive the SAME deduplicated successor ID!
+	// Two concurrent owner retries of OLD_ID -> both receive the SAME deduplicated successor ID!
+	const ownerPost = (id: string) => new Request(`https://api.smol.xyz/retry/${id}`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${token}` },
+	})
 	const [r1, r2] = await Promise.all([
-		appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${OLD_ID}`, { method: 'POST' }), harness.env, ctx.ctx),
-		appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${OLD_ID}`, { method: 'POST' }), harness.env, ctx.ctx),
+		appModule.app.fetch(ownerPost(OLD_ID), harness.env, ctx.ctx),
+		appModule.app.fetch(ownerPost(OLD_ID), harness.env, ctx.ctx),
 	])
 	assert.equal(r1.status, 200)
 	assert.equal(r2.status, 200)
@@ -332,7 +340,7 @@ test('Gate 2a: POST /retry/:id seeds DO immediately (no owner 404), preserves pr
 		Mint_Amm: 'CAMM',
 	})
 	const retryHealthy = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${healthyId}`, { method: 'POST' }),
+		ownerPost(healthyId),
 		harness.env,
 		ctx.ctx
 	)
@@ -753,11 +761,21 @@ test('published smol protected even with override & D1 error, retry carries atte
 	const failingD1Env = {
 		...harness.env,
 		SMOL_D1: {
-			prepare: () => ({ bind: () => ({ first: async () => { throw new Error('D1 read timeout') } }) }),
+			prepare: (sql: string) => ({
+				bind: () => ({
+					first: async () => {
+						if (sql.includes('FROM WebSessions')) return mockActiveWebSession()
+						throw new Error('D1 read timeout')
+					},
+				}),
+			}),
 		},
 	} as unknown as Env
 	const d1ErrRetry = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${pubId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${pubId}`, {
+			method: 'POST',
+			headers: { Authorization: `Bearer ${token}` },
+		}),
 		failingD1Env,
 		ctx.ctx
 	)
@@ -930,7 +948,7 @@ test('published smol protected even with override & D1 error, retry carries atte
 	}
 
 	const firstAttemptRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${recOldId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${recOldId}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }),
 		harness.env,
 		ctx.ctx
 	)
@@ -940,7 +958,7 @@ test('published smol protected even with override & D1 error, retry carries atte
 
 	// Second retry MUST recover under the EXACT same claimedId (not return ghost or duplicate!)
 	const secondAttemptRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${recOldId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${recOldId}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }),
 		harness.env,
 		ctx.ctx
 	)
@@ -1166,7 +1184,7 @@ test('published smol protected even with override & D1 error, retry carries atte
 			get: async () => ({ status: async () => ({ status: 'errored' }) }),
 		}
 		const chainRetryRes = await appModule.app.fetch(
-			new Request(`https://api.smol.xyz/retry/${chainOldId}`, { method: 'POST' }),
+			new Request(`https://api.smol.xyz/retry/${chainOldId}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }),
 			chainHarness.env,
 			ctx.ctx
 		)
@@ -1193,7 +1211,7 @@ test('published smol protected even with override & D1 error, retry carries atte
 			return stub
 		}
 		const rpcErrRes = await appModule.app.fetch(
-			new Request(`https://api.smol.xyz/retry/${rpcErrId}`, { method: 'POST' }),
+			new Request(`https://api.smol.xyz/retry/${rpcErrId}`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } }),
 			rpcErrHarness.env,
 			ctx.ctx
 		)
@@ -1278,6 +1296,8 @@ test('published smol protected even with override & D1 error, retry carries atte
 
 test('active source cannot be forked or cleaned up, unreadable terminal successor fails closed (503), historical AISG singletons refused, and KV-lag search enqueue retries', async () => {
 	const ctx = createMockExecutionContext()
+	const token = await createAuthToken(OWNER, TEST_SECRET)
+	const retryHeaders = { Authorization: `Bearer ${token}` }
 
 	// --- 1. P1: First retry on a still-running source returns source ID without claiming or creating a successor ---
 	const runHarness = createRetryCrudHarness()
@@ -1291,7 +1311,7 @@ test('active source cannot be forked or cleaned up, unreadable terminal successo
 	runHarness.workflowStatuses.set(runningSourceId, 'running')
 
 	const retryActiveRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${runningSourceId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${runningSourceId}`, { method: 'POST', headers: retryHeaders }),
 		runHarness.env,
 		ctx.ctx
 	)
@@ -1306,7 +1326,7 @@ test('active source cannot be forked or cleaned up, unreadable terminal successo
 		throw new Error('Workflows control plane timeout')
 	}
 	const retryIndeterminateRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${runningSourceId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${runningSourceId}`, { method: 'POST', headers: retryHeaders }),
 		runHarness.env,
 		ctx.ctx
 	)
@@ -1365,7 +1385,7 @@ test('active source cannot be forked or cleaned up, unreadable terminal successo
 	}
 
 	const unreadableRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${ancestorId}`, { method: 'POST' }),
+		new Request(`https://api.smol.xyz/retry/${ancestorId}`, { method: 'POST', headers: retryHeaders }),
 		unavailHarness.env,
 		ctx.ctx
 	)
@@ -1486,6 +1506,11 @@ test('active source cannot be forked or cleaned up, unreadable terminal successo
 
 test('multi-generation retries (A -> B -> C) converge on ONE successor from any ancestor/descendant ID, and interrupted replacement recovery restores B ambiguous ElevenLabs claim with 0 provider calls', async () => {
 	const ctx = createMockExecutionContext()
+	const token = await createAuthToken(OWNER, TEST_SECRET)
+	const retryReq = (id: string) => new Request(`https://api.smol.xyz/retry/${id}`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${token}` },
+	})
 
 	// --- Case 1A: Normal multi-generation chain A -> B -> C -> D converges from ANY ID in chain ---
 	const chain1 = createRetryCrudHarness()
@@ -1494,7 +1519,7 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 	chain1.workflowStatuses.set(idA, 'errored')
 
 	// Step 1: Retry failed A -> creates B
-	const resB = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idA}`, { method: 'POST' }), chain1.env, ctx.ctx)
+	const resB = await appModule.app.fetch(retryReq(idA), chain1.env, ctx.ctx)
 	assert.equal(resB.status, 200)
 	const idB = await resB.text()
 	assert.equal(chain1.createdWorkflows.length, 1)
@@ -1502,7 +1527,7 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 
 	// Step 2: B fails -> Retry failed B -> creates C (running)
 	chain1.workflowStatuses.set(idB, 'errored')
-	const resCFromB = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idB}`, { method: 'POST' }), chain1.env, ctx.ctx)
+	const resCFromB = await appModule.app.fetch(retryReq(idB), chain1.env, ctx.ctx)
 	assert.equal(resCFromB.status, 200)
 	const idC = await resCFromB.text()
 	assert.notEqual(idC, idB)
@@ -1510,20 +1535,20 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 	assert.equal(chain1.createdWorkflows[1].params.retry_id, idB)
 
 	// Step 3: Now retry failed parent A while C is running -> MUST converge on C (ZERO duplicate workflow D!)
-	const resCFromA = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idA}`, { method: 'POST' }), chain1.env, ctx.ctx)
+	const resCFromA = await appModule.app.fetch(retryReq(idA), chain1.env, ctx.ctx)
 	assert.equal(resCFromA.status, 200)
 	assert.equal(await resCFromA.text(), idC, 'Retrying failed parent A must converge on B running successor C')
 	assert.equal(chain1.createdWorkflows.length, 2, 'Must NOT spawn a second running successor D when retrying parent A')
 
 	// Step 4: C fails -> retry A creates D -> retrying B and C both converge on D
 	chain1.workflowStatuses.set(idC, 'errored')
-	const resDFromA = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idA}`, { method: 'POST' }), chain1.env, ctx.ctx)
+	const resDFromA = await appModule.app.fetch(retryReq(idA), chain1.env, ctx.ctx)
 	assert.equal(resDFromA.status, 200)
 	const idD = await resDFromA.text()
 	assert.equal(chain1.createdWorkflows.length, 3)
 	assert.equal(chain1.createdWorkflows[2].params.retry_id, idC)
-	const resDFromB = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idB}`, { method: 'POST' }), chain1.env, ctx.ctx)
-	const resDFromC = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${idC}`, { method: 'POST' }), chain1.env, ctx.ctx)
+	const resDFromB = await appModule.app.fetch(retryReq(idB), chain1.env, ctx.ctx)
+	const resDFromC = await appModule.app.fetch(retryReq(idC), chain1.env, ctx.ctx)
 	assert.equal(await resDFromB.text(), idD)
 	assert.equal(await resDFromC.text(), idD)
 	assert.equal(chain1.createdWorkflows.length, 3)
@@ -1539,12 +1564,12 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 	legacyChain.workflowStatuses.set(legA, 'errored')
 	legacyChain.workflowStatuses.set(legB, 'errored')
 
-	const legResB = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${legB}`, { method: 'POST' }), legacyChain.env, ctx.ctx)
+	const legResB = await appModule.app.fetch(retryReq(legB), legacyChain.env, ctx.ctx)
 	assert.equal(legResB.status, 200)
 	const legC = await legResB.text()
 	assert.equal(legacyChain.createdWorkflows.length, 1)
 
-	const legResA = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${legA}`, { method: 'POST' }), legacyChain.env, ctx.ctx)
+	const legResA = await appModule.app.fetch(retryReq(legA), legacyChain.env, ctx.ctx)
 	assert.equal(legResA.status, 200)
 	assert.equal(await legResA.text(), legC, 'Retrying parent A on a legacy chain without retry_chain_root_id must follow B -> C')
 	assert.equal(legacyChain.createdWorkflows.length, 1, 'Must NOT spawn duplicate D on legacy chain')
@@ -1559,10 +1584,10 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 	revChain.workflowStatuses.set(revA, 'errored')
 	revChain.workflowStatuses.set(revB, 'errored')
 
-	const revResA = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${revA}`, { method: 'POST' }), revChain.env, ctx.ctx)
+	const revResA = await appModule.app.fetch(retryReq(revA), revChain.env, ctx.ctx)
 	assert.equal(revResA.status, 200)
 	const revC = await revResA.text()
-	const revResB = await appModule.app.fetch(new Request(`https://api.smol.xyz/retry/${revB}`, { method: 'POST' }), revChain.env, ctx.ctx)
+	const revResB = await appModule.app.fetch(retryReq(revB), revChain.env, ctx.ctx)
 	assert.equal(revResB.status, 200)
 	assert.equal(await revResB.text(), revC, 'Retrying B after A replaced B -> C must converge on C')
 	assert.equal(revChain.createdWorkflows.length, 1)
@@ -1609,7 +1634,7 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 	}
 
 	const interruptedRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${crashA}`, { method: 'POST' }),
+		retryReq(crashA),
 		crashHarness.env,
 		ctx.ctx
 	)
@@ -1623,7 +1648,7 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 
 	// Now recover by retrying A: MUST recover exact reserved ID C AND seed C with B's ambiguous ElevenLabs claim!
 	const recoveredRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${crashA}`, { method: 'POST' }),
+		retryReq(crashA),
 		crashHarness.env,
 		ctx.ctx
 	)
@@ -1662,6 +1687,11 @@ test('multi-generation retries (A -> B -> C) converge on ONE successor from any 
 
 test('expired Workflow instance (instance.not_found) NEVER overwrites successor DO ambiguous ElevenLabs claim with predecessor failed claim, and blocks second paid submission', async () => {
 	const ctx = createMockExecutionContext()
+	const token = await createAuthToken(OWNER, TEST_SECRET)
+	const retryReq = (id: string) => new Request(`https://api.smol.xyz/retry/${id}`, {
+		method: 'POST',
+		headers: { Authorization: `Bearer ${token}` },
+	})
 
 	// --- Case A: Full expired successor DO B (has payload + its own ambiguous ElevenLabs claim, NO remaining Workflow instance) ---
 	const expHarness = createRetryCrudHarness()
@@ -1705,7 +1735,7 @@ test('expired Workflow instance (instance.not_found) NEVER overwrites successor 
 
 	// Retry A through the HTTP handler
 	const retryRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${idA}`, { method: 'POST' }),
+		retryReq(idA),
 		expHarness.env,
 		ctx.ctx
 	)
@@ -1774,7 +1804,7 @@ test('expired Workflow instance (instance.not_found) NEVER overwrites successor 
 	})
 
 	const minRes = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${minA}`, { method: 'POST' }),
+		retryReq(minA),
 		minHarness.env,
 		ctx.ctx
 	)
@@ -1798,7 +1828,7 @@ test('expired Workflow instance (instance.not_found) NEVER overwrites successor 
 		return origCreate(opts)
 	}
 	const scRes1 = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${scA}`, { method: 'POST' }),
+		retryReq(scA),
 		seedCrashHarness.env,
 		ctx.ctx
 	)
@@ -1807,7 +1837,7 @@ test('expired Workflow instance (instance.not_found) NEVER overwrites successor 
 	assert.equal(seedCrashHarness.doNs.getStorage(reservedScB).get('retry_seed_pending'), true)
 
 	const scRes2 = await appModule.app.fetch(
-		new Request(`https://api.smol.xyz/retry/${scA}`, { method: 'POST' }),
+		retryReq(scA),
 		seedCrashHarness.env,
 		ctx.ctx
 	)

@@ -47,6 +47,7 @@ export async function updateUsername(c: Context<HonoEnv>) {
 	let keyId: string
 	let nativeSid: string | null = null
 	let nativeExpiresAt: string | null = null
+	let webSid: string | null = null
 
 	if (isNative) {
 		const session = nativeSession(c)
@@ -65,13 +66,15 @@ export async function updateUsername(c: Context<HonoEnv>) {
 		const payload = c.get('jwtPayload')
 		const sub = typeof payload?.sub === 'string' ? payload.sub : ''
 		const key = typeof payload?.key === 'string' ? payload.key.trim() : ''
+		const sid = typeof payload?.sid === 'string' ? payload.sid.trim() : ''
 		const exp = typeof payload?.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : 0
 		const nowSec = Math.floor(Date.now() / 1000)
-		if (!sub || !StrKey.isValidContract(sub) || !key || exp <= nowSec) {
+		if (!sub || !StrKey.isValidContract(sub) || !key || !sid || exp <= nowSec) {
 			throw new HTTPException(401, { message: 'Invalid token' })
 		}
 		address = sub
 		keyId = payload!.key
+		webSid = sid
 	}
 
 	if (!hasJsonContentType(c)) {
@@ -111,27 +114,21 @@ export async function updateUsername(c: Context<HonoEnv>) {
 
 	const db = c.env.SMOL_D1
 	const activeAccountSql = `NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active')`
-	const activeNativeSessionSql = `EXISTS (
-		SELECT 1 FROM NativeSessions
+	const sessionTable = isNative ? 'NativeSessions' : 'WebSessions'
+	const activeSessionId = isNative ? nativeSid : webSid
+	const activeSessionSql = `EXISTS (
+		SELECT 1 FROM ${sessionTable}
 		WHERE sid = ?3 AND address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL}
 	)`
 
-	const upsertStmt = isNative
-		? db.prepare(`
-			INSERT INTO Users ("Address", Username)
-			SELECT ?1, ?2
-			WHERE ${activeAccountSql}
-				AND NOT EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
-				AND ${activeNativeSessionSql}
-			ON CONFLICT ("Address") DO UPDATE SET Username = excluded.Username
-		`).bind(address, username, nativeSid)
-		: db.prepare(`
-			INSERT INTO Users ("Address", Username)
-			SELECT ?1, ?2
-			WHERE ${activeAccountSql}
-				AND NOT EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
-			ON CONFLICT ("Address") DO UPDATE SET Username = excluded.Username
-		`).bind(address, username)
+	const upsertStmt = db.prepare(`
+		INSERT INTO Users ("Address", Username)
+		SELECT ?1, ?2
+		WHERE ${activeAccountSql}
+			AND NOT EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
+			AND ${activeSessionSql}
+		ON CONFLICT ("Address") DO UPDATE SET Username = excluded.Username
+	`).bind(address, username, activeSessionId)
 
 	// MUST immediately follow upsertStmt so SQLite `changes()` reflects statement 1's write count.
 	// Advances epoch when the creator has any public song or non-deleted mixtape (covers both
@@ -148,38 +145,24 @@ export async function updateUsername(c: Context<HonoEnv>) {
 	`).bind(address)
 
 	// Guarded mirror: never writes on a refused/inactive/logged-out request and skips expired rows.
-	const mirrorSessionsStmt = isNative
-		? db.prepare(`
-			UPDATE NativeSessions SET username = ?2
-			WHERE address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL} AND username IS NOT ?2
-				AND ${activeAccountSql}
-				AND ${activeNativeSessionSql}
-				AND EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
-		`).bind(address, username, nativeSid)
-		: db.prepare(`
-			UPDATE NativeSessions SET username = ?2
-			WHERE address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL} AND username IS NOT ?2
-				AND ${activeAccountSql}
-				AND EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
-		`).bind(address, username)
+	const mirrorSessionsStmt = db.prepare(`
+		UPDATE NativeSessions SET username = ?2
+		WHERE address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL} AND username IS NOT ?2
+			AND ${activeAccountSql}
+			AND ${activeSessionSql}
+			AND EXISTS (SELECT 1 FROM Users WHERE "Address" = ?1 AND Username = ?2)
+	`).bind(address, username, activeSessionId)
 
-	const readbackStmt = isNative
-		? db.prepare(`
-			SELECT
-				(SELECT Username FROM Users WHERE "Address" = ?1) AS username,
-				EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active') AS isInactive,
-				EXISTS (SELECT 1 FROM Smols WHERE "Address" = ?1 AND Public = 1) AS hasPublicSmols,
-				EXISTS (
-					SELECT 1 FROM NativeSessions
-					WHERE sid = ?2 AND address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL}
-				) AS sessionActive
-		`).bind(address, nativeSid)
-		: db.prepare(`
-			SELECT
-				(SELECT Username FROM Users WHERE "Address" = ?1) AS username,
-				EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active') AS isInactive,
-				EXISTS (SELECT 1 FROM Smols WHERE "Address" = ?1 AND Public = 1) AS hasPublicSmols
-		`).bind(address)
+	const readbackStmt = db.prepare(`
+		SELECT
+			(SELECT Username FROM Users WHERE "Address" = ?1) AS username,
+			EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?1 AND status <> 'active') AS isInactive,
+			EXISTS (SELECT 1 FROM Smols WHERE "Address" = ?1 AND Public = 1) AS hasPublicSmols,
+			EXISTS (
+				SELECT 1 FROM ${sessionTable}
+				WHERE sid = ?2 AND address = ?1 AND revoked_at IS NULL AND expires_at > ${DB_NOW_ISO_SQL}
+			) AS sessionActive
+	`).bind(address, activeSessionId)
 
 	const playlistsStmt = db.prepare(`
 		SELECT DISTINCT p.Title
@@ -198,10 +181,13 @@ export async function updateUsername(c: Context<HonoEnv>) {
 	])
 
 	const row = (state.results[0] as RenameStateRow | undefined) ?? null
-	if (isNative && !row?.sessionActive) {
-		return c.json({ error: 'Invalid or missing native session' }, 401)
+	if (row?.isInactive) {
+		return c.json({ error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' }, 403)
 	}
-	if (!row || row.isInactive || row.username !== username) {
+	if (!row?.sessionActive) {
+		return c.json({ error: isNative ? 'Invalid or missing native session' : 'Invalid session' }, 401)
+	}
+	if (row.username !== username) {
 		return c.json({ error: 'Account unavailable', code: 'ACCOUNT_UNAVAILABLE' }, 403)
 	}
 
