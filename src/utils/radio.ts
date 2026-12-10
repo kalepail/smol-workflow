@@ -19,6 +19,7 @@ export const RADIO_MAX_LIMIT = 20
 export const RADIO_RESERVE_SIZE = 10
 export const RADIO_MAX_ISSUED_IDS = 256
 export const RADIO_MAX_EXPANDED_HOPS = 16
+/** A cursor expires this long after it was issued, so a station keeps playing while someone listens. */
 export const RADIO_CURSOR_TTL_MS = 6 * 60 * 60 * 1000
 export const RADIO_VECTOR_TOP_K = 50
 const RADIO_SHORTLIST_CAP = 80
@@ -70,11 +71,13 @@ export type RadioResponse = {
 }
 
 export type RadioCursorPayload = {
-	v: 1
+	v: 2
 	seedId: string
 	viewer: string
 	discovery: number
 	startedAt: number
+	/** When this cursor was signed: the expiry slides with every page. */
+	issuedAt: number
 	sessionSeed: string
 	issuedIds: string[]
 	recentArtists: string[]
@@ -434,13 +437,15 @@ export function verifyRadioCursor(
 
 	const payload = parsed as Partial<RadioCursorPayload>
 	if (
-		payload.v !== 1
+		payload.v !== 2
 		|| payload.seedId !== expected.seedId
 		|| payload.viewer !== expected.viewer
 		|| typeof payload.discovery !== 'number'
 		|| !Number.isFinite(payload.discovery)
 		|| typeof payload.startedAt !== 'number'
 		|| !Number.isFinite(payload.startedAt)
+		|| typeof payload.issuedAt !== 'number'
+		|| !Number.isFinite(payload.issuedAt)
 		|| typeof payload.sessionSeed !== 'string'
 		|| !Array.isArray(payload.issuedIds)
 		|| !Array.isArray(payload.recentArtists)
@@ -451,7 +456,7 @@ export function verifyRadioCursor(
 	}
 
 	const nowMs = expected.nowMs ?? Date.now()
-	if (nowMs - payload.startedAt > RADIO_CURSOR_TTL_MS) {
+	if (nowMs - payload.issuedAt > RADIO_CURSOR_TTL_MS) {
 		throw new HTTPException(400, { message: 'Radio session expired' })
 	}
 
@@ -460,11 +465,12 @@ export function verifyRadioCursor(
 	}
 
 	return {
-		v: 1,
+		v: 2,
 		seedId: payload.seedId,
 		viewer: payload.viewer,
 		discovery: clamp(payload.discovery, 0, 1),
 		startedAt: payload.startedAt,
+		issuedAt: payload.issuedAt,
 		sessionSeed: payload.sessionSeed,
 		issuedIds: payload.issuedIds.filter((id): id is string => typeof id === 'string'),
 		recentArtists: payload.recentArtists.filter((a): a is string => typeof a === 'string').slice(0, 3),
@@ -998,11 +1004,12 @@ export async function startRadioStation(
 		? null
 		: signRadioCursor(
 			{
-				v: 1,
+				v: 2,
 				seedId,
 				viewer: viewerKey,
 				discovery,
 				startedAt,
+				issuedAt: startedAt,
 				sessionSeed,
 				issuedIds,
 				recentArtists: deliveredRecent,
@@ -1110,6 +1117,7 @@ export async function nextRadioStationBatch(
 				: signRadioCursor(
 					{
 						...state,
+						issuedAt: nowMs,
 						issuedIds: nextIssued,
 						recentArtists: nextRecent,
 						reserveIds: remainingReserve,
@@ -1215,6 +1223,7 @@ export async function nextRadioStationBatch(
 		: signRadioCursor(
 			{
 				...state,
+				issuedAt: nowMs,
 				issuedIds: nextIssued,
 				recentArtists: nextRecent,
 				expandedHops: nextExpandedHops,

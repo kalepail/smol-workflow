@@ -13,6 +13,7 @@ smol-native-api (SONG_GENERATOR)    ──┼──► smol-workflow (Hono + Wor
                                            ├─► Cloudflare AI Gateway BYOK (`smol`, ElevenLabs-only, 60 req/day) -> ElevenLabs Music v2.5
                                            ├─► kale-worker (RPC Service Binding: Stellar relay submitTransaction + mainnet chain reads)
                                            ├─► UserQuotaDO (generation quota + play-beacon gate shards)
+                                           ├─► ChallengeLimiterDO (exact per-IP passkey challenge limit)
                                            └─► D1 (smol-d1) · KV (SMOL_KV) · R2 (smol-r2) · Vectorize · Queues
 ```
 
@@ -31,6 +32,7 @@ src/
 ├── tx-workflow.ts           # Stellar minting Workflow (sign -> submit -> confirm -> persist, D1 phase records)
 ├── do.ts                    # Durable Objects: SmolDurableObject (v1) & SmolState (v2, retained)
 ├── quota-do.ts              # UserQuotaDO (SQLite): daily/burst generation quota + play-beacon admission
+├── challenge-limiter-do.ts  # ChallengeLimiterDO (SQLite): exact per-IP challenge issuance windows
 ├── middleware/auth.ts       # parseAuth / optionalAuth / requireAdmin
 ├── utils.ts                 # RFC 9110 byte-range parser
 ├── ai/

@@ -6,12 +6,13 @@ import test, { after, before, type TestContext } from 'node:test'
 import { sign, decode } from 'hono/jwt'
 import { xdr } from '@stellar/stellar-sdk/base'
 import { contractDataKey, storageKey } from '../src/utils/chain'
-import { issueAuthChallenge, prepareAuthChallenge } from '../src/utils/auth-challenges'
+import { challengeLimiterKey, issueAuthChallenge, prepareAuthChallenge } from '../src/utils/auth-challenges'
 import { pruneAuthRecords } from '../src/utils/auth-prune'
 import { nativeSigningKey } from '../src/middleware/native-auth'
 import {
 	createAuthToken, createMockDoNamespace, createMockEdgeCache, createMockExecutionContext,
 	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, FAKE_PNG_B64,
+	openChallengeLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -54,7 +55,7 @@ function setup(t: TestContext) {
 	const messages: SearchQueueMessage[] = []
 	const environment = {
 		SMOL_D1: d1, SMOL_KV: KV, SMOL_BUCKET: bucket.bucket, DURABLE_OBJECT: durable.namespace,
-		NATIVE_API_ENABLED: 'true', AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
+		NATIVE_API_ENABLED: 'true', CHALLENGE_LIMITER: openChallengeLimiter,
 		SECRET: secret, NATIVE_JWT_SECRET: nativeSecret, ADMIN_SECRET: adminSecret,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },
 		WORKFLOW: {
@@ -222,24 +223,116 @@ test('web login accepts only an issued web challenge, once, from an approved pas
 	assert.equal((await web(foreign.challenge, foreign.challengeId, 'https://evil.example')).status, 400)
 })
 
-test('both challenge endpoints share a per-IP issuance limit', async (t) => {
-	const h = setup(t)
-	const keys: string[] = []
-	h.environment.AUTH_CHALLENGE_LIMITER = { limit: async ({ key }: { key: string }) => {
-		keys.push(key)
-		return { success: keys.filter((seen) => seen === key).length <= 2 }
-	} } as unknown as RateLimit
-	const issue = (path: string, ip: string) => h.request(path, {
+function strictChallengeLimiter(t: TestContext, h: ReturnType<typeof setup>) {
+	const limiter = createMockUserQuotaNamespace(worker.ChallengeLimiterDO)
+	h.environment.CHALLENGE_LIMITER = limiter.namespace as unknown as Env['CHALLENGE_LIMITER']
+	t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 10, 12) })
+	const issue = (path: string, ip = '203.0.113.7') => h.request(path, {
 		method: 'POST', headers: { 'CF-Connecting-IP': ip }, body: { purpose: 'signin' },
 	})
-	assert.equal((await issue('/auth/challenge', '203.0.113.7')).status, 200)
-	assert.equal((await issue('/v1/ios/auth/challenge', '203.0.113.7')).status, 200)
-	const limited = await issue('/auth/challenge', '203.0.113.7')
+	return { limiter, issue }
+}
+
+const challengePaths = ['/auth/challenge', '/v1/ios/auth/challenge']
+
+test('challenge issuance: web and native share one exact per-IP burst count with a real Retry-After', async (t) => {
+	const h = setup(t)
+	const { issue } = strictChallengeLimiter(t, h)
+	for (let i = 0; i < 10; i++) {
+		assert.equal((await issue(challengePaths[i % 2])).status, 200, `request ${i + 1} of the burst`)
+		t.mock.timers.tick(500)
+	}
+	const limited = await issue('/v1/ios/auth/challenge')
 	assert.equal(limited.status, 429)
-	assert.equal(limited.headers.get('Retry-After'), '60')
-	assert.equal((await issue('/v1/ios/auth/challenge', '203.0.113.7')).status, 429)
+	assert.equal(await limited.text(), 'Too many passkey challenges; try again shortly')
+	assert.equal(limited.headers.get('Retry-After'), '5', 'the oldest of the ten leaves the 10 s window in 5 s')
+	assert.equal((await issue('/auth/challenge')).status, 429, 'the web endpoint shares the native count')
 	assert.equal((await issue('/auth/challenge', '198.51.100.9')).status, 200, 'other clients are unaffected')
-	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AuthChallenges').get()?.n, 3, 'a limited request writes nothing')
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AuthChallenges').get()?.n, 11, 'a limited request writes nothing')
+
+	t.mock.timers.tick(4_999)
+	const edge = await issue('/auth/challenge')
+	assert.equal(edge.status, 429, 'one millisecond before the slot frees')
+	assert.equal(edge.headers.get('Retry-After'), '1')
+	t.mock.timers.tick(1)
+	assert.equal((await issue('/auth/challenge')).status, 200, 'the slot frees exactly when Retry-After ends')
+	const slid = await issue('/v1/ios/auth/challenge')
+	assert.equal(slid.status, 429, 'the window slides one hit at a time')
+	assert.equal(slid.headers.get('Retry-After'), '1', 'the next hit leaves 500 ms later, rounded up')
+	t.mock.timers.tick(500)
+	assert.equal((await issue('/v1/ios/auth/challenge')).status, 200)
+})
+
+test('challenge issuance: the sustained 10-minute window slides and an idle key leaves no storage', async (t) => {
+	const h = setup(t)
+	const { limiter, issue } = strictChallengeLimiter(t, h)
+	const first = Date.now()
+	for (let i = 0; i < 60; i++) {
+		assert.equal((await issue(challengePaths[i % 2])).status, 200, `request ${i + 1} at one per second`)
+		t.mock.timers.tick(1_000)
+	}
+	const limited = await issue('/auth/challenge')
+	assert.equal(limited.status, 429)
+	assert.equal(limited.headers.get('Retry-After'), '540', 'the first hit leaves the 10-minute window in 540 s')
+
+	t.mock.timers.tick(540_000 - 1)
+	assert.equal((await issue('/v1/ios/auth/challenge')).status, 429)
+	t.mock.timers.tick(1)
+	assert.equal(Date.now(), first + 600_000)
+	assert.equal((await issue('/v1/ios/auth/challenge')).status, 200, 'the 10-minute slot frees on time')
+	const next = await issue('/auth/challenge')
+	assert.equal(next.status, 429, 'only one hit left the window')
+	assert.equal(next.headers.get('Retry-After'), '1')
+
+	const name = 'auth-challenge:203.0.113.7'
+	const instance = limiter.getInstance(name) as InstanceType<typeof worker.ChallengeLimiterDO>
+	const tables = () => limiter.instances.get(name)!.db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`).all()
+	assert.equal(limiter.getAlarm(name), first + 600_000 + 600_000, 'the alarm follows the newest admitted hit')
+	await instance.alarm()
+	assert.equal(tables().length, 1, 'an early alarm keeps hits that are still in the window')
+	assert.equal(limiter.getAlarm(name), first + 1_200_000)
+	t.mock.timers.tick(600_000)
+	await instance.alarm()
+	assert.deepEqual(tables(), [], 'the alarm deletes the idle key')
+	assert.equal(limiter.getAlarm(name), null)
+	assert.equal((await issue('/auth/challenge')).status, 200, 'a wiped key starts a fresh count')
+})
+
+test('challenge limiter keys IPv4 by address and IPv6 by /64', () => {
+	assert.equal(challengeLimiterKey('203.0.113.7'), '203.0.113.7')
+	assert.equal(challengeLimiterKey(undefined), 'unknown')
+	for (const ip of ['2001:db8:1:2::1', '2001:0DB8:0001:0002:ffff:eeee:dddd:cccc', '2001:db8:1:2::']) {
+		assert.equal(challengeLimiterKey(ip), '2001:db8:1:2::/64', ip)
+	}
+	assert.equal(challengeLimiterKey('2001:db8::1'), '2001:db8:0:0::/64')
+	assert.equal(challengeLimiterKey('::1'), '0:0:0:0::/64')
+	assert.notEqual(challengeLimiterKey('2001:db8:1:3::1'), challengeLimiterKey('2001:db8:1:2::1'))
+	assert.equal(challengeLimiterKey('::ffff:203.0.113.7'), '::ffff:203.0.113.7')
+})
+
+test('challenge issuance fails open when the limiter throws or stalls', async (t) => {
+	const h = setup(t)
+	const errors = t.mock.method(console, 'error', () => {})
+	const issue = (path: string) => h.request(path, { method: 'POST', headers: { 'CF-Connecting-IP': '203.0.113.7' }, body: { purpose: 'signup' } })
+
+	h.environment.CHALLENGE_LIMITER = { idFromName: () => { throw new Error('namespace unavailable') } } as unknown as Env['CHALLENGE_LIMITER']
+	assert.equal((await issue('/auth/challenge')).status, 200)
+	h.environment.CHALLENGE_LIMITER = { idFromName: (name: string) => name,
+		get: () => ({ take: async () => { throw new Error('Durable Object reset') } }) } as unknown as Env['CHALLENGE_LIMITER']
+	assert.equal((await issue('/v1/ios/auth/challenge')).status, 200)
+
+	let stalled = false
+	h.environment.CHALLENGE_LIMITER = { idFromName: (name: string) => name,
+		get: () => ({ take: () => { stalled = true; return new Promise(() => {}) } }) } as unknown as Env['CHALLENGE_LIMITER']
+	t.mock.timers.enable({ apis: ['setTimeout'] })
+	const pending = issue('/auth/challenge')
+	while (!stalled) await new Promise((resolve) => setImmediate(resolve))
+	t.mock.timers.tick(3_000)
+	assert.equal((await pending).status, 200, 'a stalled limiter admits after 3 s')
+
+	assert.deepEqual(errors.mock.calls.map((call) => call.arguments[1]),
+		['namespace unavailable', 'Durable Object reset', 'no answer in 3000 ms'])
+	assert.equal(h.db.prepare('SELECT COUNT(*) AS n FROM AuthChallenges').get()?.n, 3)
 })
 
 test('native registration and assertion pin origin, RP and user verification; signin never registers a credential', async (t) => {
@@ -745,7 +838,7 @@ test('native signup can retry before commit and its passkey can use a bound web 
 	const nonce = await h.challenge('signup')
 	const body = { type: 'signup', challengeId: nonce.challengeId, response: key.registration(nonce.challenge), username: 'Pixel.42' }
 	const exchange = (username = body.username) => h.request('/v1/ios/auth/exchange', { method: 'POST', body: { ...body, username } })
-	assert.equal((await exchange('invalid name')).status, 400)
+	assert.equal((await exchange('invalid/name')).status, 400)
 	const readEntries = h.environment.KALE_WORKER.readEntries
 	h.environment.KALE_WORKER.readEntries = async () => { throw new Error('temporary chain outage') }
 	assert.equal((await exchange()).status, 503)

@@ -650,6 +650,11 @@ export function createSqliteBackedStorage(db: DatabaseSync) {
 		async deleteAlarm() {
 			scheduledAlarm = null
 		},
+		async deleteAll() {
+			const tables = db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`).all()
+			for (const { name } of tables as { name: string }[]) db.exec(`DROP TABLE "${name}"`)
+			scheduledAlarm = null
+		},
 		transactionSync<T>(closure: () => T): T {
 			if (inTransaction) {
 				return closure()
@@ -747,6 +752,12 @@ export function createMockUserQuotaNamespace<T extends object>(
 		},
 	}
 }
+
+/** A challenge limiter that admits everything, for suites that do not test issuance limits. */
+export const openChallengeLimiter = {
+	idFromName: (name: string) => name,
+	get: () => ({ take: async () => ({ allowed: true }) }),
+} as unknown as Env['CHALLENGE_LIMITER']
 
 export async function createAuthToken(sub: string, secret: string, usr = 'tester') {
 	return await sign(

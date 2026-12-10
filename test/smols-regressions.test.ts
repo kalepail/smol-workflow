@@ -14,6 +14,7 @@ import {
 	createSqliteD1,
 	createWorkflowStep,
 	installCloudflareStubs,
+	openChallengeLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -88,7 +89,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: wrappedDo,
 		NATIVE_API_ENABLED: 'true',
-		AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
+		CHALLENGE_LIMITER: openChallengeLimiter,
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		KALE_WORKER: { readEntries: async () => ({ latestLedger: 1000, archiveAware: true, entries: [] }) },

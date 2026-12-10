@@ -250,11 +250,12 @@ test('HMAC radio cursor validates signature, viewer, seedId, and expiration', ()
 	const secret = 'unit-test-secret'
 	const now = Date.parse('2026-12-10T10:00:00Z')
 	const payload: RadioCursorPayload = {
-		v: 1,
+		v: 2,
 		seedId: 'seed-1',
 		viewer: 'anon',
 		discovery: 0.5,
 		startedAt: now,
+		issuedAt: now,
 		sessionSeed: 'abcdef123456',
 		issuedIds: ['seed-1', 't1'],
 		recentArtists: ['artistA'],
@@ -269,6 +270,17 @@ test('HMAC radio cursor validates signature, viewer, seedId, and expiration', ()
 	assert.throws(() => verifyRadioCursor(token, secret, { seedId: 'seed-2', viewer: 'anon', nowMs: now + 1000 }))
 	assert.throws(() => verifyRadioCursor(token, secret, { seedId: 'seed-1', viewer: 'user-1', nowMs: now + 1000 }))
 	assert.throws(() => verifyRadioCursor(token, secret, { seedId: 'seed-1', viewer: 'anon', nowMs: now + 7 * 60 * 60 * 1000 }))
+
+	// The expiry slides with each page: a station started 10 hours ago keeps going while it is listened to.
+	const hour = 60 * 60 * 1000
+	const refreshed = signRadioCursor({ ...payload, issuedAt: now + 10 * hour }, secret)
+	const live = verifyRadioCursor(refreshed, secret, { seedId: 'seed-1', viewer: 'anon', nowMs: now + 15 * hour })
+	assert.equal(live.startedAt, now, 'scoring keeps the session start')
+	assert.equal(live.issuedAt, now + 10 * hour)
+	assert.throws(() => verifyRadioCursor(refreshed, secret, { seedId: 'seed-1', viewer: 'anon', nowMs: now + 16 * hour + 1 }),
+		/Radio session expired/)
+	const v1 = signRadioCursor({ ...payload, v: 1 } as unknown as RadioCursorPayload, secret)
+	assert.throws(() => verifyRadioCursor(v1, secret, { seedId: 'seed-1', viewer: 'anon', nowMs: now + 1000 }), /Invalid radio cursor/)
 })
 
 test('POST /radio/:seedId & /next deliver vector tracks, drain reserve without extra Vectorize queries, and drop NSFW candidates', async () => {
@@ -335,6 +347,11 @@ test('POST /radio/:seedId & /next deliver vector tracks, drain reserve without e
 	const seen = new Set([...page1.tracks.map((t) => t.Id), ...page2.tracks.map((t) => t.Id)])
 	assert.equal(seen.size, 4, 'No duplicate tracks across pages')
 	assert.ok(!seen.has('cand03'))
+	const decode = (cursor: string | null) => JSON.parse(Buffer.from(cursor!.split('.')[0], 'base64url').toString('utf8')) as RadioCursorPayload
+	const [first, second] = [decode(page1.cursor), decode(page2.cursor)]
+	assert.equal(first.issuedAt, first.startedAt)
+	assert.equal(second.startedAt, first.startedAt)
+	assert.ok(second.issuedAt >= first.issuedAt, 'each page re-signs the cursor with a fresh expiry')
 })
 
 test('unindexed brand-new song uses instant D1 tag fallback instead of 409; private song returns 404', async () => {

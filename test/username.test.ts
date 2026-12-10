@@ -7,7 +7,7 @@ import { derivePasskeyKitContractId } from '../src/passkey'
 import { parseUsername, displayUsername } from '../src/utils/username'
 import {
 	createAuthToken, createMockDoNamespace, createMockExecutionContext,
-	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs,
+	createMockR2Bucket, createMockUserQuotaNamespace, createSqliteD1, installCloudflareStubs, openChallengeLimiter,
 } from './helpers/harness'
 import { createPasskeyFixture as passkey } from './helpers/passkeys'
 
@@ -66,7 +66,7 @@ function setup(t: TestContext) {
 		SMOL_BUCKET: bucket.bucket,
 		DURABLE_OBJECT: durable.namespace,
 		NATIVE_API_ENABLED: 'true',
-		AUTH_CHALLENGE_LIMITER: { limit: async () => ({ success: true }) },
+		CHALLENGE_LIMITER: openChallengeLimiter,
 		SECRET,
 		NATIVE_JWT_SECRET: NATIVE_SECRET,
 		ADMIN_SECRET,
@@ -137,18 +137,26 @@ test('parseUsername enforces canonical rules, NFKC, BiDi/invisible blocking, and
 	assert.deepEqual(parseUsername('  Alice  '), { ok: true, username: 'Alice' })
 	assert.deepEqual(parseUsername('Ａｌｉｃｅ'), { ok: true, username: 'Alice' })
 	assert.deepEqual(parseUsername('a'.repeat(32)), { ok: true, username: 'a'.repeat(32) })
+	assert.deepEqual(parseUsername('Jane Doe'), { ok: true, username: 'Jane Doe' })
+	assert.deepEqual(parseUsername('  DJ   Pixel  42 '), { ok: true, username: 'DJ Pixel 42' })
+	assert.deepEqual(parseUsername('Ａｌｉｃｅ Ｂ'), { ok: true, username: 'Alice B' })
+	assert.deepEqual(parseUsername('ab'), { ok: true, username: 'ab' })
+	assert.deepEqual(parseUsername('a b'), { ok: true, username: 'a b' })
+	assert.deepEqual(parseUsername(`${'a'.repeat(16)}     ${'b'.repeat(15)}`), { ok: true, username: `${'a'.repeat(16)} ${'b'.repeat(15)}` })
 
 	// Length & type failures
 	assert.deepEqual(parseUsername(42), { ok: false, reason: 'type' })
 	assert.deepEqual(parseUsername(null), { ok: false, reason: 'type' })
 	assert.deepEqual(parseUsername({}), { ok: false, reason: 'type' })
-	assert.deepEqual(parseUsername('ab'), { ok: false, reason: 'length' })
+	assert.deepEqual(parseUsername('a'), { ok: false, reason: 'length' })
+	assert.deepEqual(parseUsername('  a  '), { ok: false, reason: 'length' })
 	assert.deepEqual(parseUsername('a'.repeat(33)), { ok: false, reason: 'length' })
 	assert.deepEqual(parseUsername('a'.repeat(200)), { ok: false, reason: 'length' })
 	assert.deepEqual(parseUsername('   '), { ok: false, reason: 'length' })
 
 	// Format, invisible, BiDi, non-ASCII whitespace, punctuation-only
-	assert.deepEqual(parseUsername('has space'), { ok: false, reason: 'format' })
+	assert.deepEqual(parseUsername('. -'), { ok: false, reason: 'format' })
+	assert.deepEqual(parseUsername('has\u3000space'), { ok: false, reason: 'format' })
 	assert.deepEqual(parseUsername('emoji🙂x'), { ok: false, reason: 'format' })
 	assert.deepEqual(parseUsername('<b>x</b>'), { ok: false, reason: 'format' })
 	assert.deepEqual(parseUsername('...'), { ok: false, reason: 'format' })
@@ -162,7 +170,7 @@ test('parseUsername enforces canonical rules, NFKC, BiDi/invisible blocking, and
 	assert.deepEqual(parseUsername('e\u0301clair'), { ok: false, reason: 'format' })
 
 	// Reserved variants (case- and separator-folded)
-	for (const reserved of ['Smol', 'SMOL', 's.m.o.l', 'Deleted_account', 'deleted-account', 'Admin', 'staff', 'system', 'null']) {
+	for (const reserved of ['Smol', 'SMOL', 's.m.o.l', 'Deleted_account', 'deleted-account', 'Admin', 'staff', 'system', 'null', 'ad min', 'Deleted account', 'S M O L', 'smol xyz']) {
 		assert.deepEqual(parseUsername(reserved), { ok: false, reason: 'reserved' }, `expected reserved: ${reserved}`)
 	}
 

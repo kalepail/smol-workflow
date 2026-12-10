@@ -3,6 +3,7 @@ import { cors } from 'hono/cors'
 import { HTTPException } from 'hono/http-exception'
 import { SmolDurableObject, SmolState } from './do'
 import { UserQuotaDO } from './quota-do'
+import { ChallengeLimiterDO } from './challenge-limiter-do'
 import { Workflow } from './workflow'
 import { TxWorkflow } from './tx-workflow'
 import type { HonoEnv } from './types'
@@ -126,4 +127,4 @@ const handler = {
 	},
 } satisfies ExportedHandler<Env>
 
-export { Workflow, TxWorkflow, SmolDurableObject, SmolState, UserQuotaDO, handler as default }
+export { Workflow, TxWorkflow, SmolDurableObject, SmolState, UserQuotaDO, ChallengeLimiterDO, handler as default }

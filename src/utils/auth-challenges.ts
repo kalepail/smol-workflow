@@ -94,10 +94,43 @@ export async function prepareAuthChallenge(
 	}
 }
 
+const LIMITER_TIMEOUT_MS = 3_000
+
+/** The limiter key for a client IP. IPv6 clients are grouped by /64, the block one subscriber controls. */
+export function challengeLimiterKey(ip: string | undefined) {
+	if (!ip) return 'unknown'
+	if (!ip.includes(':') || ip.includes('.')) return ip
+	const [head, tail] = ip.toLowerCase().split('::')
+	const left = head ? head.split(':') : []
+	const right = tail ? tail.split(':') : []
+	const groups = tail === undefined ? left : [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right]
+	return `${groups.slice(0, 4).map((group) => group.replace(/^0+(?=.)/, '')).join(':')}::/64`
+}
+
+/** One exact count per key across every location. Any limiter failure or stall admits the request. */
+async function takeChallengeSlot(env: Env, ip: string | undefined) {
+	let timer: ReturnType<typeof setTimeout> | undefined
+	try {
+		const stub = env.CHALLENGE_LIMITER.get(env.CHALLENGE_LIMITER.idFromName(`auth-challenge:${challengeLimiterKey(ip)}`))
+		return await Promise.race([
+			stub.take(),
+			new Promise<never>((_, reject) => {
+				timer = setTimeout(() => reject(new Error(`no answer in ${LIMITER_TIMEOUT_MS} ms`)), LIMITER_TIMEOUT_MS)
+			}),
+		])
+	} catch (error) {
+		console.error('Challenge limiter unavailable; admitting request:', error instanceof Error ? error.message : 'UnknownError')
+		return null
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
 /** Challenges are anonymous D1 writes, so each client IP gets a bounded issuance rate. */
 export async function limitChallengeIssuance(c: Context<HonoEnv>, next: Next) {
-	const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
-	const { success } = await c.env.AUTH_CHALLENGE_LIMITER.limit({ key: `auth-challenge:${ip}` })
-	if (!success) return c.text('Too many passkey challenges; try again shortly', 429, { 'Retry-After': '60' })
+	const slot = await takeChallengeSlot(c.env, c.req.header('cf-connecting-ip'))
+	if (slot && !slot.allowed) {
+		return c.text('Too many passkey challenges; try again shortly', 429, { 'Retry-After': String(slot.retryAfter) })
+	}
 	await next()
 }

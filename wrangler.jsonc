@@ -75,6 +75,11 @@
             {
                 "name": "USER_QUOTA",
                 "class_name": "UserQuotaDO"
+            },
+            // Exact per-IP passkey challenge issuance limit (web and native), one instance per key.
+            {
+                "name": "CHALLENGE_LIMITER",
+                "class_name": "ChallengeLimiterDO"
             }
         ]
     },
@@ -102,14 +107,6 @@
             }
         ]
     },
-    // Per-location cap on anonymous passkey challenge issuance (web and native), keyed by client IP.
-    "ratelimits": [
-        {
-            "name": "AUTH_CHALLENGE_LIMITER",
-            "namespace_id": "41201",
-            "simple": { "limit": 20, "period": 60 }
-        }
-    ],
     /**
    * Environment Variables
    * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
@@ -175,6 +172,12 @@
             "tag": "v3",
             "new_sqlite_classes": [
                 "UserQuotaDO"
+            ]
+        },
+        {
+            "tag": "v4",
+            "new_sqlite_classes": [
+                "ChallengeLimiterDO"
             ]
         }
     ],
