@@ -10,7 +10,7 @@ const EMBEDDING_MODEL = '@cf/baai/bge-m3'
 // Replaces @cf/meta/llama-3.2-3b-instruct, which Workers AI deprecated on 2026-11-20.
 export const TAG_EXTRACTION_MODEL = '@cf/google/gemma-4-26b-a4b-it'
 const SEARCH_TOP_K = 100
-const SEARCH_RRF_K = 60
+export const SEARCH_RRF_K = 60
 const SEARCH_MAX_LIMIT = 20
 const SEARCH_HYDRATION_BATCH = 40
 const SEARCH_FINALIZE_DELAY_SECONDS = 8
@@ -20,9 +20,9 @@ const SEARCH_BACKFILL_UPSERT_BATCH_SIZE = 12
 const MAX_LYRICS_CHARS = 5000
 const MAX_TAG_EXTRACTION_LYRICS_CHARS = 3000
 
-const SEARCH_MODALITIES = ['style', 'title', 'lyrics', 'description'] as const
+export const SEARCH_MODALITIES = ['style', 'title', 'lyrics', 'description'] as const
 
-const MODALITY_WEIGHTS = {
+export const MODALITY_WEIGHTS = {
 	style: 1,
 	title: 0.7,
 	lyrics: 0.5,
@@ -1632,12 +1632,58 @@ function buildVectorFilter(modality: SearchModality, hints: ParsedSearchHints): 
 	return filter
 }
 
-function extractSmolId(match: VectorizeMatch): string {
+export function extractSmolId(match: VectorizeMatch): string {
 	const smolId = typeof match.metadata?.smol_id === 'string'
 		? match.metadata.smol_id
 		: match.id.split(':')[0]
 
 	return smolId
+}
+
+export type ModalityQueryOutcome = {
+	matchesByModality: Record<SearchModality, VectorizeMatches>
+	failedModalities: SearchModality[]
+}
+
+/**
+ * Retrieve raw per-modality nearest neighbors for a seed smol while preserving
+ * per-modality failure visibility (unlike `resolveQueryMap` which flattens errors).
+ * Defaults to `topK: 50` with `returnMetadata: 'indexed'` so results stay safely
+ * within Cloudflare Vectorize's metadata-returning topK limit and carry canonical `smol_id`.
+ */
+export async function querySimilarModalities(
+	env: Env,
+	smolId: string,
+	options: {
+		topK?: number
+		hints?: ParsedSearchHints
+	} = {}
+): Promise<ModalityQueryOutcome> {
+	const topK = Math.min(Math.max(options.topK ?? 50, 1), 50)
+	const hints = options.hints ?? {}
+	const failedModalities: SearchModality[] = []
+
+	const entries = await Promise.all(
+		SEARCH_MODALITIES.map(async (modality) => {
+			try {
+				const res = await getSearchIndex(env).queryById(buildVectorId(smolId, modality), {
+					topK,
+					returnMetadata: 'indexed',
+					filter: buildVectorFilter(modality, hints),
+				})
+				return [modality, res] as const
+			} catch (error) {
+				console.warn(`Radio vector query failed for ${modality}:`, error)
+				failedModalities.push(modality)
+				return [modality, { matches: [], count: 0 }] as const
+			}
+		})
+	)
+
+	return {
+		matchesByModality: Object.fromEntries(entries) as Record<SearchModality, VectorizeMatches>,
+		failedModalities,
+	}
 }
 
 async function resolveQueryMap(

@@ -12,6 +12,7 @@ import {
 import { getArtistSmols } from './artists'
 import { getPlaylist } from './playlists'
 import { getSearch, getSimilar } from './search'
+import { postNextRadio, postStartRadio } from './radio'
 import { deleteLike, getLikes, setLike } from './likes'
 import { getQuota } from './quota'
 import { recordPlay } from './plays'
@@ -43,6 +44,8 @@ ios.get('/smols', optionalNativeAuth, getSmols)
 ios.get('/smols/:id', optionalNativeAuth, getSmol)
 ios.get('/search', optionalNativeAuth, getSearch)
 ios.get('/search/:id/similar', optionalNativeAuth, getSimilar)
+ios.post('/radio/:seedId', optionalNativeAuth, postStartRadio)
+ios.post('/radio/:seedId/next', optionalNativeAuth, postNextRadio)
 ios.get('/artists/:address/smols', optionalNativeAuth, getArtistSmols)
 ios.get('/playlist/:title', optionalNativeAuth, getPlaylist)
 ios.get('/created', requireNativeAuth, getCreated)

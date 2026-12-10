@@ -40,7 +40,13 @@ async function readCatalogEpoch(env: Env | undefined): Promise<number | null> {
 export async function publicCache(c: Context<HonoEnv, string>, next: Next) {
 	const cache = edgeCache()
 	const origin = c.req.header('Origin')
-	const isListedOrigin = !origin || allowedCorsOrigin(origin, c.env.ALLOW_LOCALHOST_ORIGINS === 'true') !== null
+	const isListedOrigin =
+		!origin
+		|| allowedCorsOrigin(
+			origin,
+			c.env.ALLOW_LOCALHOST_ORIGINS === 'true',
+			(c.env as { EXTRA_CORS_ORIGINS?: string }).EXTRA_CORS_ORIGINS
+		) !== null
 	if (!cache || !isListedOrigin) return next()
 
 	const epoch = await readCatalogEpoch(c.env)
