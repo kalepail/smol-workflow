@@ -553,8 +553,8 @@ test('account deletion checks proof purpose, revokes both channels, removes app 
 	}
 	h.db.prepare('INSERT INTO Mixtapes (Id, Title, Desc, Smols, Address) VALUES (?, ?, ?, ?, ?)')
 		.run('owner-mix', 'Mix', '', 'erased,minted', owner.address)
-	h.db.prepare('INSERT INTO Likes VALUES (?, ?)').run('erased', other.address)
-	h.db.prepare('INSERT INTO Likes VALUES (?, ?)').run('minted', owner.address)
+	h.db.prepare('INSERT INTO Likes (Id, "Address") VALUES (?, ?)').run('erased', other.address)
+	h.db.prepare('INSERT INTO Likes (Id, "Address") VALUES (?, ?)').run('minted', owner.address)
 	assert.equal((await send('/push/tokens', 'POST', { id: 'installation', deviceToken: 'test-device' })).status, 201)
 	assert.equal((await send('/push/tokens', 'POST', { id: 'installation', deviceToken: 'different' }, other.token)).status, 404)
 	assert.equal((await send('/push/tokens', 'POST', { id: 'live-job', smolId, liveActivityToken: 'live' })).status, 201)

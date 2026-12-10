@@ -15,6 +15,7 @@ export async function getLikes(c: Context<HonoEnv, '/'>) {
 		FROM Likes l
 		INNER JOIN Smols s ON s.Id = l.Id
 		WHERE l."Address" = ? AND ${filter.sql}
+		ORDER BY l.Liked_At DESC, l.rowid DESC
 	`)
 		.bind(c.get('jwtPayload')!.sub, ...filter.bindings)
 		.all<{ Id: string }>()
@@ -51,7 +52,9 @@ export async function putLike(c: Context<HonoEnv, '/:id'>) {
 		throw new HTTPException(404, { message: 'Smol not found' })
 	}
 
-	await env.SMOL_D1.prepare(`INSERT OR IGNORE INTO Likes (Id, "Address") VALUES (?1, ?2)`)
+	await env.SMOL_D1.prepare(
+		`INSERT OR IGNORE INTO Likes (Id, "Address", Liked_At) VALUES (?1, ?2, CURRENT_TIMESTAMP)`
+	)
 		.bind(id, payload.sub)
 		.run()
 
@@ -67,8 +70,8 @@ export async function setLike(c: Context<HonoEnv, '/:id'>) {
 		c.env.SMOL_D1.prepare(`SELECT 1 FROM Smols s WHERE s.Id = ? AND ${filter.sql}`)
 			.bind(id, ...filter.bindings),
 		c.env.SMOL_D1.prepare(`
-			INSERT OR IGNORE INTO Likes (Id, Address)
-			SELECT s.Id, ? FROM Smols s WHERE s.Id = ? AND ${filter.sql}
+			INSERT OR IGNORE INTO Likes (Id, Address, Liked_At)
+			SELECT s.Id, ?, CURRENT_TIMESTAMP FROM Smols s WHERE s.Id = ? AND ${filter.sql}
 				AND NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ? AND status <> 'active')
 		`).bind(address, id, ...filter.bindings, address),
 	])

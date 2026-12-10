@@ -3,7 +3,14 @@ import { isWorkflowAlreadyExistsError, isWorkflowNotFoundError } from '../utils/
 import { HTTPException } from 'hono/http-exception'
 import type { HonoEnv } from '../types'
 import { parseAuth, optionalAuth, requireAdmin } from '../middleware/auth'
-import { catalogPagination, buildCursorWhereClause, paginate } from '../utils/pagination'
+import {
+	buildCursorWhereClause,
+	buildLikeCursorWhereClause,
+	catalogPagination,
+	paginate,
+	paginateLikes,
+	type PaginationResponse,
+} from '../utils/pagination'
 import { purgeCacheByTags } from '../utils/cache'
 import { artistSmolsCacheTag, playlistCacheTags } from '../utils/cache-tags'
 import { getPendingSmols, insertPendingSmol, updatePendingSmol } from '../utils/pending-smols'
@@ -352,12 +359,26 @@ async function checkSongReferenceStatus(env: Env, musicId: string): Promise<'ref
 	}
 }
 
+async function formatSmolListResponse(
+	c: Context<HonoEnv>,
+	items: SmolListItem[],
+	pagination: PaginationResponse,
+) {
+	if (c.get('native') && items.length) {
+		const records = await c.env.SMOL_KV.get<WorkflowSteps>(items.map(({ Id }) => Id), 'json')
+		return {
+			smols: items.map((item) => ({ ...item, playable: !isRestrictedNsfw(records.get(item.Id)?.nsfw) })),
+			pagination,
+		}
+	}
+	return { smols: items, pagination }
+}
+
 /** One `LIMIT + 1` page of smol list items from `from` (aliased `s`), newest first. */
 async function listSmols(c: Context<HonoEnv>, from: string, conditions: string, bindings: unknown[]) {
 	const { limit, cursor, scope } = catalogPagination(c)
 	const filter = catalogFilter('s', catalogViewer(c))
 	const [where, ...cursorBindings] = buildCursorWhereClause(cursor, `${conditions} AND ${filter.sql}`, 's.')
-	const native = c.get('native')
 	const { results } = await c.env.SMOL_D1.prepare(`
 		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public, s.Address, ${USERNAME_COLUMN_SQL}
 		FROM ${from}
@@ -368,11 +389,7 @@ async function listSmols(c: Context<HonoEnv>, from: string, conditions: string, 
 		LIMIT ?
 	`).bind(...bindings, ...filter.bindings, ...cursorBindings, limit + 1).all<SmolListItem>()
 	const { items, pagination } = paginate(results, limit, scope)
-	if (native && items.length) {
-		const records = await c.env.SMOL_KV.get<WorkflowSteps>(items.map(({ Id }) => Id), 'json')
-		return { smols: items.map((item) => ({ ...item, playable: !isRestrictedNsfw(records.get(item.Id)?.nsfw) })), pagination }
-	}
-	return { smols: items, pagination }
+	return formatSmolListResponse(c, items, pagination)
 }
 
 // Get all public smols
@@ -411,10 +428,27 @@ export async function getCreated(c: Context<HonoEnv, '/created'>) {
 smols.get('/created', privateNoStore, parseAuth, getCreated)
 smols.get('/created/pending', privateNoStore, parseAuth, getPendingSmols)
 
-// Get smols liked by authenticated user (never shared-cached)
+// Get smols liked by authenticated user (never shared-cached), ordered newest-liked first.
 export async function getLiked(c: Context<HonoEnv, '/liked'>) {
-	const from = 'Smols s INNER JOIN Likes l ON s.Id = l.Id'
-	return c.json(await listSmols(c, from, 'l."Address" = ?', [c.get('jwtPayload')!.sub]))
+	const { limit, cursor, scope } = catalogPagination(c)
+	const filter = catalogFilter('s', catalogViewer(c))
+	const [where, ...cursorBindings] = buildLikeCursorWhereClause(cursor, `l."Address" = ? AND ${filter.sql}`, 'l.')
+	const { results } = await c.env.SMOL_D1.prepare(`
+		SELECT s.Id, s.Title, s.Song_1, s.Mint_Token, s.Mint_Amm, s.Created_At, s.Public, s.Address, ${USERNAME_COLUMN_SQL},
+			l.Liked_At AS _Liked_At, l.rowid AS _Like_Rowid
+		FROM Likes l
+		INNER JOIN Smols s ON s.Id = l.Id
+		LEFT JOIN Users u ON u."Address" = s."Address"
+		LEFT JOIN AccountStatus a ON a.address = s."Address"
+		WHERE ${where}
+		ORDER BY l.Liked_At DESC, l.rowid DESC
+		LIMIT ?
+	`)
+		.bind(c.get('jwtPayload')!.sub, ...filter.bindings, ...cursorBindings, limit + 1)
+		.all<SmolListItem & { _Liked_At: string; _Like_Rowid: number }>()
+	const { items: rawItems, pagination } = paginateLikes(results, limit, scope)
+	const items: SmolListItem[] = rawItems.map(({ _Liked_At: _a, _Like_Rowid: _r, ...item }) => item)
+	return c.json(await formatSmolListResponse(c, items, pagination))
 }
 smols.get('/liked', privateNoStore, parseAuth, getLiked)
 

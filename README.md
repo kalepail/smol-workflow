@@ -75,7 +75,8 @@ migrations/
 ├── 0004_users_address_unique.sql        # Unique Users.Address
 ├── 0005_ios_native.sql                  # Native sessions, challenges, reports, blocks, account status
 ├── 0006_ios_wire_fixes.sql              # Native wire/play receipt hardening
-└── 0007_mixtape_drafts.sql              # Per-user server-backed MixtapeDrafts cart table
+├── 0007_mixtape_drafts.sql              # Per-user server-backed MixtapeDrafts cart table
+└── 0008_likes_liked_at.sql              # Likes.Liked_At + idx_likes_address_liked_at for newest-liked sorting
 ```
 
 ## API Endpoints

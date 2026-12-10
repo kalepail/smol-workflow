@@ -18,6 +18,12 @@ export interface CursorData {
 	scope?: string
 }
 
+export interface LikeCursorData {
+	likedAt: string
+	rowid: number
+	scope?: string
+}
+
 export interface PaginationResponse {
 	nextCursor: string | null
 	hasMore: boolean
@@ -44,6 +50,15 @@ export function parsePaginationParams(url: URL): PaginationParams {
 	return { limit, cursor }
 }
 
+function decodeCursorScope(cursor: string): string | undefined {
+	try {
+		const data = JSON.parse(atob(cursor)) as { scope?: unknown }
+		return typeof data?.scope === 'string' ? data.scope : undefined
+	} catch {
+		return undefined
+	}
+}
+
 /**
  * Encode cursor data to base64 string
  */
@@ -54,7 +69,7 @@ export function catalogPagination(c: Context<HonoEnv>) {
 	const path = url.pathname === '/v1/ios/smols' ? '/' : url.pathname
 	const view = JSON.stringify([path, encodeURIComponent(url.searchParams.get('q')?.trim() ?? ''), c.get('nativeSession')?.address ?? null])
 	const scope = native ? view : undefined
-	const cursorScope = cursor && decodeCursor(cursor)?.scope
+	const cursorScope = cursor ? decodeCursorScope(cursor) : undefined
 	// The guest feed can fall back to the equivalent web feed during a native API outage.
 	if (cursorScope && cursorScope !== (path === '/' ? view : scope)) {
 		throw new HTTPException(400, { message: 'Cursor belongs to a different catalog view' })
@@ -144,4 +159,68 @@ export function buildCursorWhereClause(
 	}
 
 	return [cursorCondition, cursorData.createdAt, cursorData.createdAt, cursorData.id]
+}
+
+export function encodeLikeCursor(likedAt: string, rowid: number, scope?: string): string {
+	const data: LikeCursorData = { likedAt, rowid, scope }
+	return btoa(JSON.stringify(data))
+}
+
+export function decodeLikeCursor(cursor: string): LikeCursorData | null {
+	try {
+		const data = JSON.parse(atob(cursor)) as Partial<LikeCursorData>
+		if (
+			typeof data.likedAt === 'string'
+			&& typeof data.rowid === 'number'
+			&& Number.isSafeInteger(data.rowid)
+			&& data.rowid > 0
+		) {
+			return {
+				likedAt: data.likedAt,
+				rowid: data.rowid,
+				scope: typeof data.scope === 'string' ? data.scope : undefined,
+			}
+		}
+		return null
+	} catch {
+		return null
+	}
+}
+
+export function paginateLikes<T extends { _Liked_At: string; _Like_Rowid: number }>(
+	rows: T[],
+	limit: number,
+	scope?: string,
+): { items: T[]; pagination: PaginationResponse } {
+	const items = rows.slice(0, limit)
+	const last = items[items.length - 1]
+	const hasMore = rows.length > limit && last !== undefined
+	return {
+		items,
+		pagination: {
+			nextCursor: hasMore ? encodeLikeCursor(last._Liked_At, last._Like_Rowid, scope) : null,
+			hasMore,
+		},
+	}
+}
+
+export function buildLikeCursorWhereClause(
+	cursor: string | undefined,
+	additionalConditions: string,
+	tablePrefix: string = 'l.',
+): [string, string, number] | [string] {
+	if (!cursor) {
+		return [additionalConditions]
+	}
+
+	const cursorData = decodeLikeCursor(cursor)
+	if (!cursorData) {
+		return [additionalConditions]
+	}
+
+	return [
+		`${additionalConditions} AND (${tablePrefix}Liked_At, ${tablePrefix}rowid) < (?, ?)`,
+		cursorData.likedAt,
+		cursorData.rowid,
+	]
 }

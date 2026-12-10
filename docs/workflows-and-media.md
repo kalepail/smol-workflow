@@ -55,6 +55,7 @@
 | `0005_ios_native.sql` | Native sessions, passkey challenges, reports, blocks, and account deletion status tables. |
 | `0006_ios_wire_fixes.sql` | Native play receipts and account deletion receipt hardening. |
 | `0007_mixtape_drafts.sql` | Per-user server-backed `MixtapeDrafts` table for cross-device unpublished mixtape carts. |
+| `0008_likes_liked_at.sql` | Adds `Likes.Liked_At` (`TEXT NOT NULL DEFAULT ''`) and `idx_likes_address_liked_at` so `/liked` sorts newest-liked first while preserving legacy `rowid` order. |
 
 - Workflow writes assume `0001` and `0003`: 1-track Smols store SQL `NULL` in `Song_2`, and a replayed publish fills `Tags` only where it is still `NULL`. `GET /:id` still normalizes legacy `''` to `null`.
 - The live `d1_migrations` ledger is seeded, so `wrangler d1 migrations apply smol-d1 --remote` is the normal path.

@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS Users (
 CREATE TABLE IF NOT EXISTS Likes (
     Id TEXT NOT NULL,
     "Address" TEXT NOT NULL,
+    Liked_At TEXT NOT NULL DEFAULT '',
     UNIQUE (Id, "Address")
 );
 
@@ -75,6 +76,10 @@ ON Smols(Song_2);
 
 CREATE INDEX IF NOT EXISTS idx_likes_address_id
 ON Likes("Address", Id);
+
+-- Mirrors migrations/0008_likes_liked_at.sql.
+CREATE INDEX IF NOT EXISTS idx_likes_address_liked_at
+ON Likes("Address", Liked_At);
 
 CREATE INDEX IF NOT EXISTS idx_playlists_title_id
 ON Playlists(Title, Id);
