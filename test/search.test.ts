@@ -3,12 +3,16 @@ import { createHash } from 'node:crypto'
 import test from 'node:test'
 import {
 	getSearchBackfillCronStatus,
+	getSearchBackfillPage,
 	isSearchQueryableState,
+	listSearchDlq,
 	processSearchQueue,
 	queueSearchIndexingBatchById,
 	queueSearchIndexingById,
 	reconcileSearchIndexingBatchById,
 	runSearchBackfillCron,
+	searchPublicSmols,
+	searchSimilarSmols,
 	TAG_EXTRACTION_MODEL,
 	SEARCH_INDEX_VERSION,
 } from '../src/utils/search'
@@ -632,7 +636,13 @@ function createReadyRequeueEnv() {
 	}
 }
 
-function createReconcileEnv() {
+function createReconcileEnv(options: {
+	presentVectorIds?: string[]
+	publicById?: Record<string, boolean>
+	moderatedById?: Record<string, boolean>
+} = {}) {
+	const readyVectorIds = ['smol-ready:s', 'smol-ready:t', 'smol-ready:l', 'smol-ready:d']
+	const presentVectorIds = options.presentVectorIds ?? readyVectorIds
 	let records: Record<string, WorkflowSteps> = {
 		'smol-ready': {
 			payload: {},
@@ -652,7 +662,8 @@ function createReconcileEnv() {
 				queued_at: '2026-03-31T12:00:00.000Z',
 				mutation_id: 'mutation-ready',
 				mutation_requested_at: '2026-03-31T12:00:05.000Z',
-				vector_ids: ['smol-ready:style'],
+				source_hash: 'hash-ready',
+				vector_ids: readyVectorIds,
 			},
 		},
 		'smol-requeue': {
@@ -676,12 +687,36 @@ function createReconcileEnv() {
 	}
 
 	const queuedMessages: SearchQueueMessage[] = []
+	const deletedKeys: string[] = []
 
 	const env = {
 		SMOL_KV: {
 			get: async (key: string) => records[key] ?? null,
 			put: async (key: string, value: string) => {
 				records[key] = JSON.parse(value) as WorkflowSteps
+			},
+			delete: async (key: string) => {
+				deletedKeys.push(key)
+			},
+		},
+		SMOL_D1: {
+			prepare(): MockPreparedStatement {
+				return {
+					bind(id: unknown) {
+						const smolId = String(id)
+						return {
+							first: async <T>() => ({
+								Id: smolId,
+								Title: records[smolId]?.lyrics?.title ?? 'Song',
+								Public: options.publicById?.[smolId] === false ? 0 : 1,
+								Instrumental: 0,
+								moderated: options.moderatedById?.[smolId] ? 1 : 0,
+							}) as T,
+							all: async <T>() => ({ results: [] as T[] }),
+							run: async () => ({ success: true }),
+						}
+					},
+				}
 			},
 		},
 		SMOL_SEARCH_INDEX: {
@@ -691,6 +726,18 @@ function createReconcileEnv() {
 				processedUpToMutation: 'mutation-other',
 				processedUpToDatetime: '2026-03-31T12:30:00.000Z',
 			}),
+			getByIds: async (ids: string[]) => ids
+				.filter((id) => presentVectorIds.includes(id))
+				.map((id) => ({
+					id,
+					values: [1, 0, 0],
+					metadata: {
+						smol_id: 'smol-ready',
+						search_version: SEARCH_INDEX_VERSION,
+						public: true,
+						source_hash: 'hash-ready',
+					},
+				})),
 		},
 		SEARCH_QUEUE: {
 			send: async (message: SearchQueueMessage) => {
@@ -703,6 +750,7 @@ function createReconcileEnv() {
 		env,
 		getRecords: () => records,
 		getQueuedMessages: () => queuedMessages,
+		getDeletedKeys: () => deletedKeys,
 	}
 }
 
@@ -1025,7 +1073,7 @@ test('upsert falls back to heuristic metadata after one unparseable model reply 
 	assert.equal(getRecords()['smol-a']?.search?.metadata?.style_primary, 'dream pop')
 })
 
-test('reconcile marks failed records ready once the processed watermark has moved past them', async () => {
+test('reconcile marks failed records ready only when vectors and public status are verified, and requeues missing vectors', async () => {
 	const { env, getRecords, getQueuedMessages } = createReconcileEnv()
 
 	const result = await reconcileSearchIndexingBatchById(env, ['smol-ready'])
@@ -1035,6 +1083,21 @@ test('reconcile marks failed records ready once the processed watermark has move
 	assert.equal(getRecords()['smol-ready']?.search?.status, 'ready')
 	assert.ok(getRecords()['smol-ready']?.search?.indexed_at)
 	assert.equal(getQueuedMessages().length, 0)
+
+	// Timestamp advanced, but vectors are missing: must requeue rather than falsely mark ready
+	const missing = createReconcileEnv({ presentVectorIds: [] })
+	const missingResult = await reconcileSearchIndexingBatchById(missing.env, ['smol-ready'])
+	assert.deepEqual(missingResult.readyIds, [])
+	assert.deepEqual(missingResult.requeuedIds, ['smol-ready'])
+	assert.equal(missing.getRecords()['smol-ready']?.search?.status, 'queued')
+	assert.equal(missing.getQueuedMessages().length, 1)
+
+	// Moderated song with verified vectors: must transition to hidden, not ready
+	const moderated = createReconcileEnv({ moderatedById: { 'smol-ready': true } })
+	const moderatedResult = await reconcileSearchIndexingBatchById(moderated.env, ['smol-ready'])
+	assert.deepEqual(moderatedResult.readyIds, [])
+	assert.equal(moderatedResult.skipped.hidden, 1)
+	assert.equal(moderated.getRecords()['smol-ready']?.search?.status, 'hidden')
 })
 
 test('reconcile requeues failed records whose old mutation is no longer pending', async () => {
@@ -1140,4 +1203,282 @@ test('scheduled backfill cron and its status are inert when SEARCH_BACKFILL_CRON
 	assert.equal((await runSearchBackfillCron(env)).status, 'disabled')
 	assert.equal((await getSearchBackfillCronStatus(env)).status, 'disabled')
 	assert.equal(getPageReads(), 0)
+})
+
+test('backfill page query excludes moderated rows via ContentModeration filter', async () => {
+	let capturedSql = ''
+	const env = {
+		SMOL_D1: {
+			prepare(sql: string): MockPreparedStatement {
+				capturedSql = sql
+				return {
+					bind() {
+						return {
+							first: async <T>() => null as T | null,
+							all: async <T>() => ({ results: [] as T[] }),
+							run: async () => ({ success: true }),
+						}
+					},
+				}
+			},
+		},
+	} as unknown as Env
+
+	await getSearchBackfillPage(env, { limit: 10 })
+	assert.match(capturedSql, /ContentModeration/)
+})
+
+test('failed queue send marks records failed + records DLQ, and stale queued records are re-queueable', async () => {
+	const kv = new Map<string, string>()
+	const sent: SearchQueueMessage[] = []
+	let failSend = true
+
+	kv.set('smol-1', JSON.stringify(cronRecord('Song 1')))
+	kv.set('smol-stale', JSON.stringify(cronRecord('Stale Song', {
+		status: 'queued',
+		version: SEARCH_INDEX_VERSION,
+		queued_at: new Date(Date.now() - 31 * 60 * 1000).toISOString(),
+	})))
+
+	const env = {
+		SMOL_KV: {
+			get: async (key: string) => {
+				const raw = kv.get(key)
+				return raw ? JSON.parse(raw) : null
+			},
+			put: async (key: string, value: string) => {
+				kv.set(key, value)
+			},
+			delete: async (key: string) => {
+				kv.delete(key)
+			},
+			list: async ({ prefix }: { prefix?: string }) => ({
+				keys: [...kv.keys()].filter((k) => !prefix || k.startsWith(prefix)).map((name) => ({ name })),
+				list_complete: true,
+			}),
+		},
+		SMOL_SEARCH_INDEX: {
+			describe: async () => ({ processedUpToMutation: 'm-0', processedUpToDatetime: '2026-03-31T00:00:00.000Z' }),
+		},
+		SEARCH_QUEUE: {
+			send: async (msg: SearchQueueMessage) => {
+				if (failSend) throw new Error('Queue unavailable')
+				sent.push(msg)
+			},
+		},
+	} as unknown as Env
+
+	await assert.rejects(() => queueSearchIndexingBatchById(env, ['smol-1']), /Queue unavailable/)
+	const afterFail = JSON.parse(kv.get('smol-1')!) as WorkflowSteps
+	assert.equal(afterFail.search?.status, 'failed')
+	const dlq = await listSearchDlq(env)
+	assert.equal(dlq.entries.length, 1)
+	assert.equal(dlq.entries[0]?.smolId, 'smol-1')
+
+	failSend = false
+	const retryBatch = await queueSearchIndexingBatchById(env, ['smol-1', 'smol-stale'])
+	assert.deepEqual(retryBatch.queuedIds.sort(), ['smol-1', 'smol-stale'])
+	assert.equal(sent.length, 1)
+})
+
+test('finalize retries transient stale queued KV reads up to attempt 3 and acks cleanly on attempt 4', async () => {
+	const record = cronRecord('Stale Read', {
+		status: 'queued',
+		version: SEARCH_INDEX_VERSION,
+		queued_at: new Date().toISOString(),
+	})
+	const env = {
+		SMOL_KV: {
+			get: async () => record,
+			put: async (_k: string, value: string) => {
+				Object.assign(record, JSON.parse(value))
+			},
+		},
+	} as unknown as Env
+
+	const attempt1 = createQueueMessage({
+		type: 'finalize',
+		smolId: 'smol-q',
+		vectorIds: ['a:s', 'a:t', 'a:l', 'a:d'],
+		mutationId: 'm-1',
+	}, 1)
+	await processSearchQueue({ messages: [attempt1.message] } as unknown as MessageBatch<SearchQueueMessage>, env, {} as ExecutionContext)
+	assert.equal(attempt1.acked, 0)
+	assert.equal(attempt1.retried.length, 1)
+
+	const attempt4 = createQueueMessage({
+		type: 'finalize',
+		smolId: 'smol-q',
+		vectorIds: ['a:s', 'a:t', 'a:l', 'a:d'],
+		mutationId: 'm-1',
+	}, 4)
+	await processSearchQueue({ messages: [attempt4.message] } as unknown as MessageBatch<SearchQueueMessage>, env, {} as ExecutionContext)
+	assert.equal(attempt4.acked, 1)
+	assert.equal(attempt4.retried.length, 0)
+	assert.equal(record.search?.status, 'queued')
+})
+
+test('terminal indexing failures record DLQ entries and completed cron replays them', async () => {
+	const kv = new Map<string, string>()
+	const sent: SearchQueueMessage[] = []
+	kv.set('smol-fail', JSON.stringify(cronRecord('Broken Song', {
+		status: 'processing',
+		version: SEARCH_INDEX_VERSION,
+		queued_at: new Date().toISOString(),
+		mutation_id: 'm-timeout',
+		mutation_requested_at: new Date().toISOString(),
+	})))
+	kv.set('__internal:search-backfill:v2', JSON.stringify({
+		version: SEARCH_INDEX_VERSION,
+		status: 'complete',
+		updated_at: new Date().toISOString(),
+	}))
+
+	const env = {
+		SEARCH_BACKFILL_CRON_ENABLED: 'true',
+		SMOL_KV: {
+			get: async (key: string) => {
+				const raw = kv.get(key)
+				return raw ? JSON.parse(raw) : null
+			},
+			put: async (key: string, value: string) => {
+				kv.set(key, value)
+			},
+			delete: async (key: string) => {
+				kv.delete(key)
+			},
+			list: async ({ prefix, limit }: { prefix?: string; limit?: number }) => ({
+				keys: [...kv.keys()].filter((k) => !prefix || k.startsWith(prefix)).slice(0, limit ?? 100).map((name) => ({ name })),
+				list_complete: true,
+			}),
+		},
+		SMOL_D1: {
+			prepare(): MockPreparedStatement {
+				return {
+					bind() {
+						return {
+							first: async <T>() => ({ Id: 'smol-fail', Title: 'Broken Song', Public: 1, Instrumental: 0, moderated: 0 }) as T,
+							all: async <T>() => ({ results: [] as T[] }),
+							run: async () => ({ success: true }),
+						}
+					},
+				}
+			},
+		},
+		SMOL_SEARCH_INDEX: {
+			describe: async () => ({ processedUpToMutation: 'm-older', processedUpToDatetime: '2020-01-01T00:00:00.000Z' }),
+		},
+		SEARCH_QUEUE: {
+			send: async (msg: SearchQueueMessage) => {
+				sent.push(msg)
+			},
+		},
+	} as unknown as Env
+
+	const timeoutMsg = createQueueMessage({
+		type: 'finalize',
+		smolId: 'smol-fail',
+		vectorIds: ['x:s', 'x:t', 'x:l', 'x:d'],
+		mutationId: 'm-timeout',
+	}, 12)
+	await processSearchQueue({ messages: [timeoutMsg.message] } as unknown as MessageBatch<SearchQueueMessage>, env, {} as ExecutionContext)
+	assert.equal(timeoutMsg.acked, 1)
+	assert.equal((JSON.parse(kv.get('smol-fail')!) as WorkflowSteps).search?.status, 'failed')
+	assert.equal((await listSearchDlq(env)).entries.length, 1)
+
+	const cronRes = await runSearchBackfillCron(env)
+	assert.equal(cronRes.status, 'complete')
+	assert.equal(sent.length, 1)
+	assert.equal(sent[0]?.type, 'upsert')
+	assert.equal((await listSearchDlq(env)).entries.length, 0)
+})
+
+test('searchPublicSmols enforces query cap, returns 503 on total Vectorize outage, uses bulk KV hydration, avoids subjective hard filters, and boosts exact title hits', async () => {
+	const seenFilters: Array<Record<string, unknown>> = []
+	let bulkKvCalls = 0
+	let failAllModalities = false
+
+	const kvRecords = new Map<string, WorkflowSteps | null>([
+		['exact-hit', cronRecord('Dancing In The Dark', READY_SEARCH)],
+		['style-hit', cronRecord('Other Track', READY_SEARCH)],
+	])
+
+	const env = {
+		AI: {
+			run: async () => ({ data: [[0.1, 0.2, 0.3]] }),
+		},
+		SMOL_SEARCH_INDEX: {
+			query: async (_vec: number[], opts: { filter?: Record<string, unknown> }) => {
+				if (opts.filter) seenFilters.push(opts.filter)
+				if (failAllModalities) throw new Error('Vectorize outage')
+				if (opts.filter?.modality === 'style') {
+					return {
+						matches: [{ id: 'style-hit:s', score: 0.9, metadata: { smol_id: 'style-hit' } }],
+						count: 1,
+					}
+				}
+				return { matches: [], count: 0 }
+			},
+		},
+		SMOL_D1: {
+			prepare(sql: string): MockPreparedStatement {
+				return {
+					bind() {
+						return {
+							first: async <T>() => null as T | null,
+							all: async <T>() => {
+								if (sql.includes('ExactMatch')) {
+									return { results: [{ Id: 'exact-hit', ExactMatch: 1 }] as T[] }
+								}
+								return {
+									results: [
+										{ Id: 'exact-hit', Address: 'G1', Username: 'alice', Title: 'Dancing In The Dark', Song_1: 's1', Mint_Token: null, Mint_Amm: null, Created_At: '2026-01-01', Public: 1 },
+										{ Id: 'style-hit', Address: 'G2', Username: 'bob', Title: 'Other Track', Song_1: 's2', Mint_Token: null, Mint_Amm: null, Created_At: '2026-01-01', Public: 1 },
+									] as T[],
+								}
+							},
+							run: async () => ({ success: true }),
+						}
+					},
+				}
+			},
+		},
+		SMOL_KV: {
+			get: async (keys: string | string[]) => {
+				if (Array.isArray(keys)) {
+					bulkKvCalls += 1
+					return new Map(keys.map((k) => [k, kvRecords.get(k) ?? null]))
+				}
+				throw new Error('Expected bulk KV get in hydrateRankedCandidates')
+			},
+		},
+	} as unknown as Env
+
+	// Over-long query -> 400
+	await assert.rejects(
+		() => searchPublicSmols(env, { query: 'a'.repeat(301) }),
+		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 400
+	)
+	await assert.rejects(
+		() => searchSimilarSmols(env, { id: 'exact-hit', refine: 'b'.repeat(301) }),
+		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 400
+	)
+
+	// Free-text query with "dark" does NOT apply brightness_level hard filter; lexical exact title beats style-only hit; hydration uses 1 bulk KV call
+	const res = await searchPublicSmols(env, { query: 'Dancing In The Dark' })
+	assert.equal(res.results[0]?.Id, 'exact-hit')
+	assert.equal(bulkKvCalls, 1)
+	assert.ok(seenFilters.every((f) => f.brightness_level === undefined && f.energy_level === undefined && f.modality_guess === undefined))
+
+	// Explicit instrumental override stays consistent with lyric_presence even if query says "with vocals"
+	seenFilters.length = 0
+	await searchPublicSmols(env, { query: 'jazz with vocals', instrumental: true })
+	assert.ok(seenFilters.every((f) => f.instrumental === true && f.lyric_presence === 'instrumental'))
+
+	// Total Vectorize outage -> 503
+	failAllModalities = true
+	await assert.rejects(
+		() => searchPublicSmols(env, { query: 'lofi' }),
+		(err: unknown) => err instanceof Error && 'status' in err && (err as { status: number }).status === 503
+	)
 })

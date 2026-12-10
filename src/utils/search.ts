@@ -12,11 +12,18 @@ export const TAG_EXTRACTION_MODEL = '@cf/google/gemma-4-26b-a4b-it'
 const SEARCH_TOP_K = 100
 const SEARCH_RRF_K = 60
 const SEARCH_MAX_LIMIT = 20
+const SEARCH_MAX_QUERY_LENGTH = 300
 const SEARCH_HYDRATION_BATCH = 40
 const SEARCH_FINALIZE_DELAY_SECONDS = 8
 const SEARCH_FINALIZE_MAX_DELAY_SECONDS = 90
 const SEARCH_FINALIZE_MAX_ATTEMPTS = 12
+const SEARCH_FINALIZE_QUEUED_RETRY_LIMIT = 3
+const SEARCH_PENDING_STALE_MS = 30 * 60 * 1000
 const SEARCH_BACKFILL_UPSERT_BATCH_SIZE = 12
+const SEARCH_DLQ_CRON_REPLAY_LIMIT = 10
+const SEARCH_LEXICAL_TITLE_LIMIT = 10
+const SEARCH_LEXICAL_EXACT_BOOST = 0.03
+const SEARCH_LEXICAL_PREFIX_BOOST = 0.015
 const MAX_LYRICS_CHARS = 5000
 const MAX_TAG_EXTRACTION_LYRICS_CHARS = 3000
 
@@ -1043,6 +1050,10 @@ async function handleMissingUpsertSource(env: Env, smolId: string, attempts: num
 				mutation_id: undefined,
 				mutation_requested_at: undefined,
 			}))
+			await recordRecoverableSearchFailure(env, 'upsert', smolId, {
+				attempts,
+				reason: 'Source data missing for search indexing',
+			})
 			return ACK_QUEUE_MESSAGE
 		}
 
@@ -1445,11 +1456,21 @@ async function finalizeSmolVectors(
 	env: Env,
 	smolId: string,
 	vectorIds: string[],
+	attempts: number,
 	messageMeta?: { mutationId?: string; sourceHash?: string }
 ): Promise<SearchQueueDisposition> {
 	const record = await getStoredSmolRecord(env, smolId)
 	if (!record?.search) {
 		return ACK_QUEUE_MESSAGE
+	}
+
+	// KV reads can be edge-cached for up to ~60s; retry briefly if a stale `queued` read arrives
+	// before `processing` is visible, while keeping `isStaleFinalizeMessage` strict for timeouts/writes.
+	if (record.search.status === 'queued' && attempts <= SEARCH_FINALIZE_QUEUED_RETRY_LIMIT) {
+		return {
+			action: 'retry',
+			delaySeconds: SEARCH_FINALIZE_DELAY_SECONDS,
+		}
 	}
 
 	if (isStaleFinalizeMessage(record.search, messageMeta)) {
@@ -1524,6 +1545,7 @@ async function finalizeSmolVectors(
 				mutation_requested_at: existing?.mutation_requested_at,
 			}
 		})
+		await clearRecoverableSearchFailure(env, 'upsert', smolId)
 		return ACK_QUEUE_MESSAGE
 	}
 
@@ -1551,45 +1573,43 @@ export function parseSearchHints(input: string | undefined | null): ParsedSearch
 		return hints
 	}
 
-	if (/(instrumental|no lyrics|without lyrics)/.test(text)) {
+	if (/\b(?:instrumental|no lyrics|without lyrics|no vocals?|without vocals?|no singing|without singing)\b/.test(text)) {
 		hints.instrumental = true
 		hints.lyricPresence = ['instrumental']
-	}
-
-	if (/(with lyrics|lyrical|vocals|singer|singing)/.test(text)) {
+	} else if (/\b(?:with lyrics|lyrical|vocals?|singer|singing)\b/.test(text)) {
 		hints.instrumental = false
 		hints.lyricPresence = ['sparse', 'lyric-heavy']
 	}
 
-	if (/(bright|brighter|warm|sunny|colorful|colourful)/.test(text)) {
+	if (/(?<!\b(?:not|no)\s)\b(?:bright|brighter|warm|sunny|colorful|colourful)\b/.test(text)) {
 		hints.brightness = 'bright'
 	}
 
-	if (/(dark|darker|cold|shadowy|moody)/.test(text)) {
+	if (/(?<!\b(?:not|no)\s)\b(?:dark|darker|cold|shadowy|moody)\b/.test(text)) {
 		hints.brightness = 'dark'
 	}
 
-	if (/(upbeat|faster|high energy|energetic|dancey)/.test(text)) {
+	if (/(?<!\b(?:not|no)\s)\b(?:upbeat|faster|high energy|energetic|dancey)\b/.test(text)) {
 		hints.energy = 'high'
 	}
 
-	if (/(calm|mellow|slow|ambient|low energy|gentle)/.test(text)) {
+	if (/(?<!\b(?:not|no)\s)\b(?:calm|mellow|slow|ambient|low energy|gentle)\b/.test(text)) {
 		hints.energy = 'low'
 	}
 
-	if (/(not in a minor key|not minor|no minor)/.test(text)) {
+	if (/\b(?:not in a minor key|not minor|no minor)\b/.test(text)) {
 		hints.excludeModality = 'minor'
 	}
 
-	if (/(not in a major key|not major|no major)/.test(text)) {
+	if (/\b(?:not in a major key|not major|no major)\b/.test(text)) {
 		hints.excludeModality = 'major'
 	}
 
-	if (/\bminor\b/.test(text) && !hints.excludeModality) {
+	if (/\b(?:in (?:a )?minor|minor key)\b/.test(text) && !hints.excludeModality) {
 		hints.modality = 'minor'
 	}
 
-	if (/\bmajor\b/.test(text) && !hints.excludeModality) {
+	if (/\b(?:in (?:a )?major|major key)\b/.test(text) && !hints.excludeModality) {
 		hints.modality = 'major'
 	}
 
@@ -1643,16 +1663,22 @@ function extractSmolId(match: VectorizeMatch): string {
 async function resolveQueryMap(
 	queries: Record<SearchModality, Promise<VectorizeMatches>>
 ): Promise<Record<SearchModality, VectorizeMatches>> {
+	let failedCount = 0
 	const entries = await Promise.all(
 		(Object.entries(queries) as [SearchModality, Promise<VectorizeMatches>][]).map(async ([modality, promise]) => {
 			try {
 				return [modality, await promise] as const
 			} catch (error) {
+				failedCount += 1
 				console.warn(`Vector search failed for ${modality}:`, error)
 				return [modality, { matches: [], count: 0 }] as const
 			}
 		})
 	)
+
+	if (entries.length > 0 && failedCount === entries.length) {
+		throw new HTTPException(503, { message: 'Search temporarily unavailable' })
+	}
 
 	return Object.fromEntries(entries) as Record<SearchModality, VectorizeMatches>
 }
@@ -1757,7 +1783,7 @@ async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Prom
 		return new Map()
 	}
 
-	const placeholders = ids.map((_, index) => `?${index + 1}`).join(', ')
+	const placeholders = ids.map(() => '?').join(', ')
 	const filter = catalogFilter('Smols', viewer)
 	const rows = await env.SMOL_D1.prepare(`
 		SELECT Smols.Id, Smols.Address, Title, Song_1, Mint_Token, Mint_Amm, Created_At, Public, ${USERNAME_COLUMN_SQL}
@@ -1772,6 +1798,43 @@ async function loadSmolRowsByIds(env: Env, ids: string[], viewer?: string): Prom
 	return new Map(rows.results.map((row) => [row.Id, row]))
 }
 
+async function findLexicalTitleMatches(
+	env: Env,
+	query: string,
+	options: { viewer?: string; instrumental?: boolean }
+): Promise<Array<{ Id: string; exact: boolean }>> {
+	if (query.length < 2) {
+		return []
+	}
+
+	const folded = query.replace(/[A-Z]+/g, (run) => run.toLowerCase())
+	const prefixPattern = `${folded.replace(/[\\%_]/g, '\\$&')}%`
+	const filter = catalogFilter('Smols', options.viewer)
+	const instrumentalSql = typeof options.instrumental === 'boolean' ? ' AND Instrumental = ?' : ''
+	const bindings: unknown[] = [
+		folded,
+		...filter.bindings,
+		...(typeof options.instrumental === 'boolean' ? [options.instrumental ? 1 : 0] : []),
+		folded,
+		prefixPattern,
+		SEARCH_LEXICAL_TITLE_LIMIT,
+	]
+
+	const { results } = await env.SMOL_D1.prepare(`
+		SELECT Id, CASE WHEN LOWER(Title) = ? THEN 1 ELSE 0 END AS ExactMatch
+		FROM Smols
+		WHERE Public = 1
+			AND ${filter.sql}${instrumentalSql}
+			AND (LOWER(Title) = ? OR LOWER(Title) LIKE ? ESCAPE '\\')
+		ORDER BY ExactMatch DESC, Created_At DESC
+		LIMIT ?
+	`)
+		.bind(...bindings)
+		.all<{ Id: string; ExactMatch: number }>()
+
+	return results.map((row) => ({ Id: row.Id, exact: row.ExactMatch === 1 }))
+}
+
 export async function getSearchBackfillPage(
 	env: Env,
 	params: {
@@ -1780,7 +1843,7 @@ export async function getSearchBackfillPage(
 	}
 ): Promise<{ rows: SearchBackfillPageRow[]; pagination: PaginationResponse }> {
 	const effectiveLimit = Math.min(Math.max(params.limit ?? SEARCH_BACKFILL_CRON_PAGE_LIMIT, 1), 100)
-	const whereClause = buildCursorWhereClause(params.cursor, 'Public = 1')
+	const whereClause = buildCursorWhereClause(params.cursor, `Public = 1 AND ${catalogFilter('Smols').sql}`)
 	const bindings: unknown[] = []
 
 	const query = `
@@ -1817,6 +1880,17 @@ export async function runSearchBackfillCron(env: Env): Promise<SearchBackfillCro
 
 	const saved = await getSearchBackfillCronState(env)
 	if (saved?.status === 'complete') {
+		if (typeof env.SMOL_KV?.list === 'function') {
+			const dlqPage = await env.SMOL_KV.list({ prefix: SEARCH_DLQ_RECORD_PREFIX, limit: SEARCH_DLQ_CRON_REPLAY_LIMIT })
+			const keys = dlqPage.keys.map(({ name }) => name)
+			if (keys.length > 0) {
+				const replayed = await replaySearchDlq(env, keys)
+				logSearchEvent('search_backfill_cron_dlq_replay', {
+					replayed: replayed.replayed.length,
+					failed: replayed.failed.length,
+				})
+			}
+		}
 		return toSearchBackfillCronResult(saved)
 	}
 
@@ -1880,11 +1954,10 @@ async function hydrateRankedCandidates(env: Env, ranked: RankedCandidate[], limi
 	for (let offset = 0; offset < ranked.length && results.length < limit; offset += SEARCH_HYDRATION_BATCH) {
 		const slice = ranked.slice(offset, offset + SEARCH_HYDRATION_BATCH)
 		const ids = slice.map((candidate) => candidate.smolId)
-		const [rowMap, records] = await Promise.all([
+		const [rowMap, recordMap] = await Promise.all([
 			loadSmolRowsByIds(env, ids, viewer),
-			Promise.all(ids.map(async (id) => [id, await getStoredSmolRecord(env, id)] as const)),
+			env.SMOL_KV.get<StoredSmolRecord>(ids, 'json'),
 		])
-		const recordMap = new Map(records)
 
 		for (const candidate of slice) {
 			if (results.length >= limit) {
@@ -1950,10 +2023,29 @@ export async function queueSearchIndexingById(env: Env, smolId: string): Promise
 		return false
 	}
 
-	await env.SEARCH_QUEUE.send({
-		type: 'upsert',
-		smolId,
-	})
+	try {
+		await env.SEARCH_QUEUE.send({
+			type: 'upsert',
+			smolId,
+		})
+	} catch (error) {
+		const errMsg = error instanceof Error ? error.message : String(error)
+		await setSearchState(env, smolId, (existing) => ({
+			...(existing ?? createQueuedSearchState()),
+			status: 'failed',
+			version: SEARCH_INDEX_VERSION,
+			indexed_at: existing?.indexed_at,
+			source_hash: existing?.source_hash,
+			last_error: `Failed to enqueue search indexing: ${errMsg}`,
+			mutation_id: undefined,
+			mutation_requested_at: undefined,
+		}))
+		await recordRecoverableSearchFailure(env, 'upsert', smolId, {
+			reason: 'Failed to enqueue search indexing',
+			error: errMsg,
+		})
+		throw error
+	}
 
 	return true
 }
@@ -1967,6 +2059,10 @@ function isSearchMutationStillPending(
 	}
 
 	if (search.status === 'queued' || search.status === 'processing') {
+		const startedAt = normalizeMutationTimestamp(search.mutation_requested_at ?? search.queued_at)
+		if (startedAt !== undefined && Date.now() - startedAt > SEARCH_PENDING_STALE_MS) {
+			return false
+		}
 		return true
 	}
 
@@ -2050,10 +2146,31 @@ export async function queueSearchIndexingBatchById(
 	}))).filter((smolId): smolId is string => Boolean(smolId))
 
 	await Promise.all(chunkArray(queuedIds, SEARCH_BACKFILL_UPSERT_BATCH_SIZE).map(async (chunk) => {
-		await env.SEARCH_QUEUE.send({
-			type: 'upsert_batch',
-			smolIds: chunk,
-		})
+		try {
+			await env.SEARCH_QUEUE.send({
+				type: 'upsert_batch',
+				smolIds: chunk,
+			})
+		} catch (error) {
+			const errMsg = error instanceof Error ? error.message : String(error)
+			await Promise.all(chunk.map(async (smolId) => {
+				await setSearchState(env, smolId, (existing) => ({
+					...(existing ?? createQueuedSearchState()),
+					status: 'failed',
+					version: SEARCH_INDEX_VERSION,
+					indexed_at: existing?.indexed_at,
+					source_hash: existing?.source_hash,
+					last_error: `Failed to enqueue search indexing batch: ${errMsg}`,
+					mutation_id: undefined,
+					mutation_requested_at: undefined,
+				}))
+				await recordRecoverableSearchFailure(env, 'upsert', smolId, {
+					reason: 'Failed to enqueue search indexing batch',
+					error: errMsg,
+				})
+			}))
+			throw error
+		}
 	}))
 
 	return {
@@ -2116,26 +2233,57 @@ export async function reconcileSearchIndexingBatchById(
 			continue
 		}
 
-		const progress = getSearchMutationProgressFromInfo(search, info, { allowTimestampFallback: true })
-		if (progress.isProcessed) {
-			await setSearchState(env, smolId, (existing) => ({
-				...(existing ?? createQueuedSearchState()),
-				status: 'ready',
-				version: SEARCH_INDEX_VERSION,
-				queued_at: existing?.queued_at,
-				indexed_at: nowIso(),
-				source_hash: existing?.source_hash,
-				vector_ids: existing?.vector_ids,
-				metadata: existing?.metadata,
-				last_error: undefined,
-				mutation_id: existing?.mutation_id,
-				mutation_requested_at: existing?.mutation_requested_at,
-			}))
+		const exactProgress = getSearchMutationProgressFromInfo(search, info)
+		const timestampProgress = exactProgress.isProcessed
+			? exactProgress
+			: getSearchMutationProgressFromInfo(search, info, { allowTimestampFallback: true })
+		let isReady = exactProgress.isProcessed
+		if (!isReady && timestampProgress.isProcessed) {
+			isReady = await verifyVectorsPresentForRevision(
+				env,
+				smolId,
+				search.vector_ids ?? getVectorIdsForSmol(smolId),
+				search.source_hash
+			)
+		}
+
+		if (isReady) {
+			const source = await loadSmolIndexSource(env, smolId)
+			if (!source || !source.public) {
+				await setSearchState(env, smolId, () => ({
+					...createHiddenSearchState(),
+					vector_ids: search.vector_ids ?? getVectorIdsForSmol(smolId),
+					mutation_id: undefined,
+					mutation_requested_at: undefined,
+				}))
+				result.skipped.hidden += 1
+				continue
+			}
+
+			await setSearchState(env, smolId, (existing) => {
+				if (existing?.status === 'hidden') {
+					return existing
+				}
+				return {
+					...(existing ?? createQueuedSearchState()),
+					status: 'ready',
+					version: SEARCH_INDEX_VERSION,
+					queued_at: existing?.queued_at,
+					indexed_at: nowIso(),
+					source_hash: existing?.source_hash,
+					vector_ids: existing?.vector_ids,
+					metadata: existing?.metadata,
+					last_error: undefined,
+					mutation_id: existing?.mutation_id,
+					mutation_requested_at: existing?.mutation_requested_at,
+				}
+			})
+			await clearRecoverableSearchFailure(env, 'upsert', smolId)
 			result.readyIds.push(smolId)
 			continue
 		}
 
-		if (isSearchMutationStillPending(search, watermark)) {
+		if (!timestampProgress.isProcessed && isSearchMutationStillPending(search, watermark)) {
 			result.skipped.pending += 1
 			continue
 		}
@@ -2193,13 +2341,39 @@ export async function searchPublicSmols(
 	if (!query) {
 		throw new HTTPException(400, { message: 'Missing search query' })
 	}
-
-	const hints = parseSearchHints(query)
-	if (typeof params.instrumental === 'boolean') {
-		hints.instrumental = params.instrumental
+	if (query.length > SEARCH_MAX_QUERY_LENGTH) {
+		throw new HTTPException(400, { message: 'Search query is too long' })
 	}
 
-	const ranked = sortCandidates(fuseMatches(await runQuerySearch(env, query, hints)).values())
+	const parsedHints = parseSearchHints(query)
+	const hints: ParsedSearchHints = {
+		instrumental: parsedHints.instrumental,
+		lyricPresence: parsedHints.lyricPresence,
+	}
+	if (typeof params.instrumental === 'boolean') {
+		hints.instrumental = params.instrumental
+		hints.lyricPresence = params.instrumental ? ['instrumental'] : ['sparse', 'lyric-heavy']
+	}
+
+	const [matchesByModality, lexicalMatches] = await Promise.all([
+		runQuerySearch(env, query, hints),
+		findLexicalTitleMatches(env, query, { viewer: params.viewer, instrumental: hints.instrumental }),
+	])
+
+	const fused = fuseMatches(matchesByModality)
+	for (const match of lexicalMatches) {
+		const boost = match.exact ? SEARCH_LEXICAL_EXACT_BOOST : SEARCH_LEXICAL_PREFIX_BOOST
+		const existing = fused.get(match.Id) ?? {
+			smolId: match.Id,
+			score: 0,
+			modalityScores: {},
+		}
+		existing.score += boost
+		existing.modalityScores.title = (existing.modalityScores.title ?? 0) + boost
+		fused.set(match.Id, existing)
+	}
+
+	const ranked = sortCandidates(fused.values())
 	return {
 		results: await hydrateRankedCandidates(env, ranked, clampSearchLimit(params.limit), params.viewer),
 	}
@@ -2214,6 +2388,11 @@ export async function searchSimilarSmols(
 		viewer?: string
 	}
 ): Promise<SearchResponse> {
+	const refine = normalizeText(params.refine)
+	if (refine.length > SEARCH_MAX_QUERY_LENGTH) {
+		throw new HTTPException(400, { message: 'Refinement query is too long' })
+	}
+
 	const filter = catalogFilter('Smols', params.viewer)
 	const source = await env.SMOL_D1.prepare(`
 		SELECT Id, Public
@@ -2232,7 +2411,6 @@ export async function searchSimilarSmols(
 		throw new HTTPException(409, { message: 'Search indexing still in progress for this smol' })
 	}
 
-	const refine = normalizeText(params.refine)
 	const hints = parseSearchHints(refine)
 	const baseCandidates = fuseMatches(await runSimilarSearch(env, params.id, hints))
 	baseCandidates.delete(params.id)
@@ -2271,7 +2449,7 @@ async function handleQueueMessage(message: Message<SearchQueueMessage>, env: Env
 				mutationId: message.body.mutationId,
 				sourceHash: message.body.sourceHash,
 			}
-			const result = await finalizeSmolVectors(env, message.body.smolId, vectorIds, messageMeta)
+			const result = await finalizeSmolVectors(env, message.body.smolId, vectorIds, message.attempts, messageMeta)
 			if (result.action === 'retry' && message.attempts >= SEARCH_FINALIZE_MAX_ATTEMPTS) {
 				// Re-check current state on timeout so a stale finalize never clobbers ready/hidden/newer processing
 				const current = await getStoredSmolRecord(env, message.body.smolId)
@@ -2300,6 +2478,11 @@ async function handleQueueMessage(message: Message<SearchQueueMessage>, env: Env
 						mutation_id: existing?.mutation_id,
 						mutation_requested_at: existing?.mutation_requested_at,
 					}
+				})
+				await recordRecoverableSearchFailure(env, 'upsert', message.body.smolId, {
+					attempts: message.attempts,
+					mutationId: message.body.mutationId,
+					reason: 'Timed out waiting for Vectorize mutation processing',
 				})
 				return ACK_QUEUE_MESSAGE
 			}
@@ -2352,6 +2535,7 @@ export async function processSearchQueue(batch: MessageBatch<SearchQueueMessage>
 				}
 
 				if (message.body.type === 'upsert_batch') {
+					const errMsg = error instanceof Error ? error.message : 'Unknown search indexing failure'
 					await Promise.all(message.body.smolIds.map(async (smolId) => {
 						await setSearchState(env, smolId, (existing) => ({
 							...(existing ?? createQueuedSearchState()),
@@ -2360,13 +2544,19 @@ export async function processSearchQueue(batch: MessageBatch<SearchQueueMessage>
 							indexed_at: existing?.indexed_at,
 							vector_ids: existing?.vector_ids ?? getVectorIdsForSmol(smolId),
 							metadata: existing?.metadata,
-							last_error: error instanceof Error ? error.message : 'Unknown search indexing failure',
+							last_error: errMsg,
 							mutation_id: existing?.mutation_id,
 							mutation_requested_at: existing?.mutation_requested_at,
 						}))
+						await recordRecoverableSearchFailure(env, 'upsert', smolId, {
+							attempts: message.attempts,
+							reason: 'Exhausted upsert_batch retries',
+							error: errMsg,
+						})
 					}))
 				} else {
 					const { smolId } = message.body
+					const errMsg = error instanceof Error ? error.message : 'Unknown search indexing failure'
 					await setSearchState(env, smolId, (existing) => ({
 						...(existing ?? createQueuedSearchState()),
 						status: 'failed',
@@ -2374,10 +2564,15 @@ export async function processSearchQueue(batch: MessageBatch<SearchQueueMessage>
 						indexed_at: existing?.indexed_at,
 						vector_ids: existing?.vector_ids ?? getVectorIdsForSmol(smolId),
 						metadata: existing?.metadata,
-						last_error: error instanceof Error ? error.message : 'Unknown search indexing failure',
+						last_error: errMsg,
 						mutation_id: existing?.mutation_id,
 						mutation_requested_at: existing?.mutation_requested_at,
 					}))
+					await recordRecoverableSearchFailure(env, 'upsert', smolId, {
+						attempts: message.attempts,
+						reason: `Exhausted ${message.body.type} retries`,
+						error: errMsg,
+					})
 				}
 				message.ack()
 				continue
