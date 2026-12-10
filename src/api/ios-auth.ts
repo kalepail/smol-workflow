@@ -4,17 +4,16 @@ import {
 } from '@simplewebauthn/server'
 import { Hono } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import { sign } from 'hono/jwt'
 import type { HonoEnv } from '../types'
 import { assertContractUndeployed, derivePasskeyKitContractId, normalizeBase64UrlId, verifyAuthenticationForTarget } from '../passkey'
 import { parseAndroidOrigins } from '../utils/android-origins'
 import { AUTH_ORIGIN, AUTH_RP_ID, issueAuthChallenge, limitChallengeIssuance, prepareAuthChallenge } from '../utils/auth-challenges'
-import { readJsonBody } from '../utils/http'
+import { privateNoStore, readJsonBody } from '../utils/http'
 import { verifyStoredPasskey } from '../utils/stored-passkey'
 import { parseUsername } from '../utils/username'
 import {
-	NATIVE_AUDIENCE, NATIVE_ISSUER, NATIVE_SESSION_SECONDS,
-	nativeAuthUnavailable, nativeSession, nativeSigningKey, requireNativeAuth, verifyNativeToken,
+	nativeAuthUnavailable, nativeSession, nativeSigningKey, requireNativeAuth,
+	shouldRenewNativeSession, signNativeToken, verifyNativeToken,
 } from '../middleware/native-auth'
 
 const iosAuth = new Hono<HonoEnv>()
@@ -132,10 +131,8 @@ iosAuth.post('/auth/exchange', async (c) => {
 	}
 
 	const now = Math.floor(Date.now() / 1000)
-	const exp = now + NATIVE_SESSION_SECONDS
 	const sid = crypto.randomUUID()
-	const expiresAt = new Date(exp * 1000).toISOString()
-	const token = await sign({ aud: NATIVE_AUDIENCE, iss: NATIVE_ISSUER, sub: user.address, sid, iat: now, exp }, secret)
+	const { token, expiresAt } = await signNativeToken({ sub: user.address, sid }, secret, now)
 	const db = env.SMOL_D1
 	const consumed = 'EXISTS (SELECT 1 FROM AuthChallenges WHERE id = ? AND consumption_id = ?)'
 	const session = db.prepare(`
@@ -175,6 +172,35 @@ async function revokeNativeSession(db: D1Database, sid: string, address: string)
 		db.prepare('DELETE FROM DevicePushTokens WHERE address = ? AND session_id = ?').bind(address, sid),
 	])
 }
+
+iosAuth.post('/auth/refresh', privateNoStore, requireNativeAuth, async (c) => {
+	const secret = nativeSigningKey(c.env)
+	if (!secret) return nativeAuthUnavailable(c)
+	const session = nativeSession(c)
+	const claimsExp = c.get('jwtPayload')?.exp
+	if (typeof claimsExp !== 'number') {
+		return c.json({ error: 'Invalid or missing native session' }, 401)
+	}
+
+	const nowMs = Date.now()
+	const now = Math.floor(nowMs / 1000)
+	if (!shouldRenewNativeSession(claimsExp, session.expiresAt, now)) {
+		return c.json({ renewed: false, expiresAt: session.expiresAt })
+	}
+
+	const signed = await signNativeToken({ sub: session.address, sid: session.sid }, secret, now)
+	const updated = await c.env.SMOL_D1.prepare(`
+		UPDATE NativeSessions
+		SET expires_at = ?1
+		WHERE sid = ?2 AND address = ?3 AND revoked_at IS NULL AND expires_at > ?4
+			AND NOT EXISTS (SELECT 1 FROM AccountStatus WHERE address = ?3 AND status <> 'active')
+	`).bind(signed.expiresAt, session.sid, session.address, new Date(nowMs).toISOString()).run()
+	if (updated.meta.changes !== 1) {
+		return c.json({ error: 'Invalid or missing native session' }, 401)
+	}
+
+	return c.json({ renewed: true, token: signed.token, expiresAt: signed.expiresAt })
+})
 
 iosAuth.post('/auth/logout', requireNativeAuth, async (c) => {
 	const { sid, address } = nativeSession(c)

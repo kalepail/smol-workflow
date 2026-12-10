@@ -1,11 +1,12 @@
 import type { Context, Next } from 'hono'
 import { HTTPException } from 'hono/http-exception'
-import { verify } from 'hono/jwt'
+import { sign, verify } from 'hono/jwt'
 import type { HonoEnv, Variables } from '../types'
 
 export const NATIVE_AUDIENCE = 'smol-ios'
 export const NATIVE_ISSUER = 'https://api.smol.xyz'
 export const NATIVE_SESSION_SECONDS = 30 * 24 * 60 * 60
+export const NATIVE_SESSION_RENEW_WINDOW_SECONDS = 7 * 24 * 60 * 60
 
 export function nativeSigningKey(env: Env) {
 	const secret = env.NATIVE_JWT_SECRET?.trim()
@@ -14,6 +15,36 @@ export function nativeSigningKey(env: Env) {
 
 export function nativeAuthUnavailable(c: Context<HonoEnv>) {
 	return c.json({ error: 'Native sign-in unavailable', code: 'NATIVE_AUTH_UNAVAILABLE' }, 503)
+}
+
+export async function signNativeToken(
+	params: { sub: string; sid: string },
+	secret: string,
+	nowSeconds = Math.floor(Date.now() / 1000),
+) {
+	const exp = nowSeconds + NATIVE_SESSION_SECONDS
+	const expiresAt = new Date(exp * 1000).toISOString()
+	const token = await sign(
+		{ aud: NATIVE_AUDIENCE, iss: NATIVE_ISSUER, sub: params.sub, sid: params.sid, iat: nowSeconds, exp },
+		secret,
+		'HS256',
+	)
+	return { token, iat: nowSeconds, exp, expiresAt }
+}
+
+/**
+ * True only inside the trailing 7-day renewal window (on either the presented JWT or the D1 row).
+ * Outside the window, `POST /v1/ios/auth/refresh` performs zero D1 writes.
+ */
+export function shouldRenewNativeSession(
+	claimsExp: number,
+	sessionExpiresAt: string,
+	nowSeconds = Math.floor(Date.now() / 1000),
+): boolean {
+	const tokenRemaining = claimsExp - nowSeconds
+	const rowExpMs = Date.parse(sessionExpiresAt)
+	const rowRemaining = Number.isFinite(rowExpMs) ? Math.floor(rowExpMs / 1000) - nowSeconds : tokenRemaining
+	return Math.min(tokenRemaining, rowRemaining) < NATIVE_SESSION_RENEW_WINDOW_SECONDS
 }
 
 export async function verifyNativeToken(token: string, secret: string) {
